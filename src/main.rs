@@ -11,7 +11,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.3.0";
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 #[repr(C)]
@@ -68,6 +68,12 @@ impl Backend {
             Backend::Ffplay => "ffplay",
         }
     }
+}
+
+enum TrackAction {
+    Next,
+    Prev,
+    Quit,
 }
 
 #[derive(Clone)]
@@ -314,15 +320,50 @@ fn strip_ansi_len(s: &str) -> usize {
     len
 }
 
-fn count_visual_rows(lines: &[String], cols: usize) -> usize {
-    let mut rows = 0;
-    for line in lines {
-        for part in line.split('\n') {
-            let l = strip_ansi_len(part);
-            rows += (l + cols - 1).checked_div(cols).unwrap_or(1).max(1);
-        }
+fn truncate_ansi(s: &str, max_w: usize) -> (String, usize) {
+    let total_w = strip_ansi_len(s);
+    if total_w <= max_w {
+        return (s.to_string(), total_w);
     }
-    rows
+    if max_w == 0 {
+        return (String::new(), 0);
+    }
+    let use_ellipsis = max_w >= 4;
+    let limit = if use_ellipsis { max_w - 1 } else { max_w };
+    let mut out = String::with_capacity(s.len() + 12);
+    let mut w = 0usize;
+    let mut in_esc = false;
+    let mut saw_esc = false;
+
+    for ch in s.chars() {
+        if in_esc {
+            out.push(ch);
+            if ch.is_ascii_alphabetic() {
+                in_esc = false;
+            }
+            continue;
+        }
+        if ch == '\x1b' {
+            in_esc = true;
+            saw_esc = true;
+            out.push(ch);
+            continue;
+        }
+        let cw = char_display_width(ch);
+        if w + cw > limit {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    if saw_esc {
+        out.push_str("\x1b[0m");
+    }
+    if use_ellipsis {
+        out.push('…');
+        w += 1;
+    }
+    (out, w)
 }
 
 fn fmt_bytes(bytes: u64) -> String {
@@ -593,19 +634,99 @@ fn fetch_palette(file: &str, k: usize) -> Vec<PaletteEntry> {
     res
 }
 
-fn pick_accent(palette: &[PaletteEntry]) -> [u8; 3] {
-    if palette.is_empty() {
-        return [56, 189, 248];
+fn rgb_to_hsl(rgb: [u8; 3]) -> (f32, f32, f32) {
+    let r = rgb[0] as f32 / 255.0;
+    let g = rgb[1] as f32 / 255.0;
+    let b = rgb[2] as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d < 1e-5 {
+        return (0.0, 0.0, l);
     }
-    palette
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let h = if (max - r).abs() < 1e-5 {
+        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
+    } else if (max - g).abs() < 1e-5 {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
+    if t < 0.0 {
+        t += 1.0;
+    }
+    if t > 1.0 {
+        t -= 1.0;
+    }
+    if t < 1.0 / 6.0 {
+        p + (q - p) * 6.0 * t
+    } else if t < 0.5 {
+        q
+    } else if t < 2.0 / 3.0 {
+        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+    } else {
+        p
+    }
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
+    if s < 1e-5 {
+        let v = (l * 255.0).round().clamp(0.0, 255.0) as u8;
+        return [v, v, v];
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let r = (hue_to_rgb(p, q, h + 1.0 / 3.0) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let g = (hue_to_rgb(p, q, h) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let b = (hue_to_rgb(p, q, h - 1.0 / 3.0) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    [r, g, b]
+}
+
+fn pick_neon_accent(palette: &[PaletteEntry]) -> [u8; 3] {
+    if palette.is_empty() {
+        return [56, 224, 255];
+    }
+    let best = palette
         .iter()
         .max_by(|a, b| {
-            let la = a.rgb[0] as f32 * 0.299 + a.rgb[1] as f32 * 0.587 + a.rgb[2] as f32 * 0.114;
-            let lb = b.rgb[0] as f32 * 0.299 + b.rgb[1] as f32 * 0.587 + b.rgb[2] as f32 * 0.114;
-            la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal)
+            let (_, sa, la) = rgb_to_hsl(a.rgb);
+            let (_, sb, lb) = rgb_to_hsl(b.rgb);
+            let score_a = sa * 1.5 + (0.5 - (la - 0.55).abs()).max(0.0);
+            let score_b = sb * 1.5 + (0.5 - (lb - 0.55).abs()).max(0.0);
+            score_a
+                .partial_cmp(&score_b)
+                .unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|e| e.rgb)
-        .unwrap_or([56, 189, 248])
+        .unwrap_or([56, 224, 255]);
+    let (h, s, l) = rgb_to_hsl(best);
+    if s < 0.10 {
+        return [240, 245, 255];
+    }
+    let neon_s = (s * 1.35).clamp(0.85, 1.0);
+    let neon_l = if (0.58..=0.78).contains(&h) {
+        l.clamp(0.68, 0.76)
+    } else {
+        l.clamp(0.62, 0.70)
+    };
+    hsl_to_rgb(h, neon_s, neon_l)
 }
 
 fn render_palette(palette: &[PaletteEntry]) -> String {
@@ -671,6 +792,29 @@ fn fetch_waveform(file: &str, bars: usize) -> Vec<f32> {
         .collect()
 }
 
+fn resample_waveform(raw: &[f32], target: usize) -> Vec<f32> {
+    if raw.is_empty() || target == 0 {
+        return Vec::new();
+    }
+    if target == raw.len() {
+        return raw.to_vec();
+    }
+    let mut out = Vec::with_capacity(target);
+    let src_len = raw.len() as f32;
+    let tgt_len = target as f32;
+    for i in 0..target {
+        let start = ((i as f32 * src_len) / tgt_len).floor() as usize;
+        let mut end = (((i + 1) as f32 * src_len) / tgt_len).ceil() as usize;
+        if end <= start {
+            end = start + 1;
+        }
+        let end = end.min(raw.len());
+        let peak = raw[start..end].iter().copied().fold(0.0f32, f32::max);
+        out.push(peak);
+    }
+    out
+}
+
 fn load_lyrics(file: &str, embedded: &str) -> Vec<LyricLine> {
     let lrc_path = Path::new(file).with_extension("lrc");
     let raw = if lrc_path.is_file() {
@@ -710,7 +854,10 @@ fn load_lyrics(file: &str, embedded: &str) -> Vec<LyricLine> {
         clean_text.push_str(rest);
         let text = clean_text.trim().to_string();
         for t in times {
-            out.push(LyricLine { t, text: text.clone() });
+            out.push(LyricLine {
+                t,
+                text: text.clone(),
+            });
         }
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
@@ -754,6 +901,7 @@ enum KeyEvent {
     Right,
     CtrlLeft,
     CtrlRight,
+    CtrlL,
     CtrlC,
 }
 
@@ -773,6 +921,9 @@ fn spawn_input_reader(tx: mpsc::Sender<KeyEvent>, stop: Arc<AtomicBool>) {
                         let rem = &slice[i..];
                         if rem[0] == 3 {
                             let _ = tx.send(KeyEvent::CtrlC);
+                            i += 1;
+                        } else if rem[0] == 12 {
+                            let _ = tx.send(KeyEvent::CtrlL);
                             i += 1;
                         } else if rem[0] == b' ' {
                             let _ = tx.send(KeyEvent::Space);
@@ -862,7 +1013,10 @@ fn sort_queue(mut list: Vec<String>, mode: Option<&str>) -> Vec<String> {
             });
         }
         "longest" | "dur-desc" | "terlama" => {
-            println!("\x1b[2mSorting {} tracks by duration (longest)...\x1b[0m", list.len());
+            println!(
+                "\x1b[2mSorting {} tracks by duration (longest)...\x1b[0m",
+                list.len()
+            );
             let mut cached: Vec<(String, f64)> = list
                 .into_iter()
                 .map(|f| {
@@ -874,7 +1028,10 @@ fn sort_queue(mut list: Vec<String>, mode: Option<&str>) -> Vec<String> {
             return cached.into_iter().map(|(f, _)| f).collect();
         }
         "shortest" | "dur-asc" | "terpendek" => {
-            println!("\x1b[2mSorting {} tracks by duration (shortest)...\x1b[0m", list.len());
+            println!(
+                "\x1b[2mSorting {} tracks by duration (shortest)...\x1b[0m",
+                list.len()
+            );
             let mut cached: Vec<(String, f64)> = list
                 .into_iter()
                 .map(|f| {
@@ -942,25 +1099,23 @@ fn start_playback(
                 .spawn()
             {
                 procs.lock().unwrap().sink = Some(child);
-                thread::spawn(move || {
-                    loop {
-                        thread::sleep(Duration::from_millis(80));
-                        if stopped.load(Ordering::Relaxed)
-                            || cur_gen.load(Ordering::Relaxed) != generation
-                        {
-                            break;
+                thread::spawn(move || loop {
+                    thread::sleep(Duration::from_millis(80));
+                    if stopped.load(Ordering::Relaxed)
+                        || cur_gen.load(Ordering::Relaxed) != generation
+                    {
+                        break;
+                    }
+                    let exited = {
+                        let mut p = procs.lock().unwrap();
+                        match p.sink.as_mut() {
+                            Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
+                            None => true,
                         }
-                        let exited = {
-                            let mut p = procs.lock().unwrap();
-                            match p.sink.as_mut() {
-                                Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
-                                None => true,
-                            }
-                        };
-                        if exited && !paused.load(Ordering::Relaxed) {
-                            let _ = done_tx.send(generation);
-                            break;
-                        }
+                    };
+                    if exited && !paused.load(Ordering::Relaxed) {
+                        let _ = done_tx.send(generation);
+                        break;
                     }
                 });
             }
@@ -985,25 +1140,23 @@ fn start_playback(
                 .spawn()
             {
                 procs.lock().unwrap().sink = Some(child);
-                thread::spawn(move || {
-                    loop {
-                        thread::sleep(Duration::from_millis(80));
-                        if stopped.load(Ordering::Relaxed)
-                            || cur_gen.load(Ordering::Relaxed) != generation
-                        {
-                            break;
+                thread::spawn(move || loop {
+                    thread::sleep(Duration::from_millis(80));
+                    if stopped.load(Ordering::Relaxed)
+                        || cur_gen.load(Ordering::Relaxed) != generation
+                    {
+                        break;
+                    }
+                    let exited = {
+                        let mut p = procs.lock().unwrap();
+                        match p.sink.as_mut() {
+                            Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
+                            None => true,
                         }
-                        let exited = {
-                            let mut p = procs.lock().unwrap();
-                            match p.sink.as_mut() {
-                                Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
-                                None => true,
-                            }
-                        };
-                        if exited && !paused.load(Ordering::Relaxed) {
-                            let _ = done_tx.send(generation);
-                            break;
-                        }
+                    };
+                    if exited && !paused.load(Ordering::Relaxed) {
+                        let _ = done_tx.send(generation);
+                        break;
                     }
                 });
             }
@@ -1199,12 +1352,14 @@ fn play_track(
     no_viz: bool,
     can_next: bool,
     show_lyrics: &mut bool,
+    lyrics_only: &mut bool,
     volume_pct: Arc<AtomicU32>,
     seek_step: &mut u64,
-    last_visual_rows: &mut usize,
+    last_line_widths: &mut Vec<usize>,
     last_frame: &mut String,
+    last_size: &mut (usize, usize),
     key_rx: &mpsc::Receiver<KeyEvent>,
-) -> bool {
+) -> TrackAction {
     let ext = Path::new(file)
         .extension()
         .and_then(|s| s.to_str())
@@ -1216,7 +1371,7 @@ fn play_track(
         meta: Metadata::fallback(file),
         meta_loaded: false,
         palette: Vec::new(),
-        accent: [56, 189, 248],
+        accent: [56, 224, 255],
         lyrics: load_lyrics(file, ""),
         waveform: Vec::new(),
         vu_l: 0.0,
@@ -1258,7 +1413,7 @@ fn play_track(
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let acc = pick_accent(&p);
+            let acc = pick_neon_accent(&p);
             let mut s = st.lock().unwrap();
             s.palette = p;
             s.accent = acc;
@@ -1269,7 +1424,7 @@ fn play_track(
         let f = file.to_string();
         let stop = Arc::clone(&stopped);
         thread::spawn(move || {
-            let w = fetch_waveform(&f, 44);
+            let w = fetch_waveform(&f, 64);
             if stop.load(Ordering::Relaxed) {
                 return;
             }
@@ -1340,6 +1495,10 @@ fn play_track(
             match ev {
                 KeyEvent::CtrlC | KeyEvent::Char('q') | KeyEvent::Char('Q') => {
                     quit = true;
+                }
+                KeyEvent::CtrlL => {
+                    *lyrics_only = !*lyrics_only;
+                    last_render = Instant::now() - Duration::from_millis(100);
                 }
                 KeyEvent::Space => {
                     let is_paused = paused.load(Ordering::Relaxed);
@@ -1479,14 +1638,25 @@ fn play_track(
                     last_render = Instant::now() - Duration::from_millis(100);
                 }
                 KeyEvent::Char('l') | KeyEvent::Char('L') => {
-                    *show_lyrics = !*show_lyrics;
+                    if *lyrics_only {
+                        *lyrics_only = false;
+                        *show_lyrics = true;
+                    } else {
+                        *show_lyrics = !*show_lyrics;
+                    }
                     last_render = Instant::now() - Duration::from_millis(100);
                 }
                 KeyEvent::Char('n') | KeyEvent::Char('N') if can_next => {
                     stopped.store(true, Ordering::Relaxed);
                     cur_gen.fetch_add(1, Ordering::Relaxed);
                     procs.lock().unwrap().kill_all();
-                    return false;
+                    return TrackAction::Next;
+                }
+                KeyEvent::Char('p') | KeyEvent::Char('P') => {
+                    stopped.store(true, Ordering::Relaxed);
+                    cur_gen.fetch_add(1, Ordering::Relaxed);
+                    procs.lock().unwrap().kill_all();
+                    return TrackAction::Prev;
                 }
                 _ => {}
             }
@@ -1496,12 +1666,14 @@ fn play_track(
             stopped.store(true, Ordering::Relaxed);
             cur_gen.fetch_add(1, Ordering::Relaxed);
             procs.lock().unwrap().kill_all();
-            return true;
+            return TrackAction::Quit;
         }
 
         if last_render.elapsed() >= Duration::from_millis(50) {
             last_render = Instant::now();
             let (cols, rows) = term_size();
+            let max_w = cols.saturating_sub(1).max(1);
+            let resized = (cols, rows) != *last_size;
 
             let is_paused = paused.load(Ordering::Relaxed);
             let elapsed = if is_paused {
@@ -1511,187 +1683,273 @@ fn play_track(
             };
             let st = state.lock().unwrap().clone();
             let dur = st.meta.duration;
-            let rem = if dur > 0.0 { (dur - elapsed).max(0.0) } else { 0.0 };
+            let rem = if dur > 0.0 {
+                (dur - elapsed).max(0.0)
+            } else {
+                0.0
+            };
             let pct = if dur > 0.0 {
                 (elapsed / dur).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let out_samples = fmt_samples(elapsed * st.meta.sample_rate_num);
-            let vol = volume_pct.load(Ordering::Relaxed);
 
             let mut lines = Vec::new();
-            lines.push(format!(
-                "\x1b[1;36mhear\x1b[0m \x1b[2m[{}/{}] [{}]{}\x1b[0m",
-                idx + 1,
-                total,
-                backend.as_str(),
-                if is_paused { " PAUSED" } else { "" }
-            ));
-            lines.push(format!("  \x1b[1mTitle\x1b[0m      : {}", st.meta.title));
-            if let Some(a) = &st.meta.artist {
-                lines.push(format!("  \x1b[1mArtist\x1b[0m     : {a}"));
-            }
-            if let Some(al) = &st.meta.album {
-                let tr = st
-                    .meta
-                    .track
-                    .as_deref()
-                    .map(|t| format!(" (#{t})"))
-                    .unwrap_or_default();
-                lines.push(format!("  \x1b[1mAlbum\x1b[0m      : {al}{tr}"));
-            }
-            if let Some(g) = &st.meta.genre {
-                let yr = st
-                    .meta
-                    .year
-                    .as_deref()
-                    .map(|y| format!(" ({y})"))
-                    .unwrap_or_default();
-                lines.push(format!("  \x1b[1mGenre\x1b[0m      : {g}{yr}"));
-            } else if let Some(y) = &st.meta.year {
-                lines.push(format!("  \x1b[1mYear\x1b[0m       : {y}"));
-            }
 
-            let enc = if !st.meta.encoding.is_empty() {
-                st.meta.encoding.as_str()
-            } else if !st.meta.codec.is_empty() {
-                st.meta.codec.as_str()
-            } else {
-                ext.as_str()
-            };
-            let fmt_parts: Vec<&str> = [
-                ext.as_str(),
-                enc,
-                st.meta.sample_rate.as_str(),
-                st.meta.bitrate.as_str(),
-                st.meta.channels.as_str(),
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect();
-            lines.push(format!(
-                "  \x1b[1mFormat\x1b[0m     : {}",
-                fmt_parts.join(" · ")
-            ));
-            lines.push(format!(
-                "  \x1b[1mFile Size\x1b[0m  : {}   \x1b[1mReplayGain\x1b[0m: {}",
-                st.meta.file_size, st.meta.replay_gain
-            ));
-            if !st.palette.is_empty() {
-                lines.push(format!(
-                    "  \x1b[1mPalette\x1b[0m    : {}",
-                    render_palette(&st.palette)
-                ));
-            }
-            lines.push(String::new());
+            if *lyrics_only {
+                lines.push(format!("\x1b[1mTitle:\x1b[0m {}", st.meta.title));
+                if let Some(a) = &st.meta.artist {
+                    lines.push(format!("\x1b[1mArtist:\x1b[0m {a}"));
+                }
 
-            if !no_viz && !st.waveform.is_empty() {
-                let played_idx = (pct * st.waveform.len() as f64).round() as usize;
-                let [ar, ag, ab] = st.accent;
-                let wave: String = st
-                    .waveform
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| {
-                        let bi = ((v * BARS.len() as f32) as usize).min(BARS.len() - 1);
-                        if i < played_idx {
-                            format!("\x1b[38;2;{ar};{ag};{ab}m{}\x1b[0m", BARS[bi])
-                        } else {
-                            format!("\x1b[2m{}\x1b[0m", BARS[bi])
+                let footer_rows = if editing_seek { 2 } else { 0 };
+                let header_rows = lines.len();
+                if rows > header_rows + footer_rows + 4 {
+                    lines.push(String::new());
+                }
+                let avail = rows.saturating_sub(lines.len() + footer_rows).max(1);
+
+                let non_empty: Vec<&LyricLine> =
+                    st.lyrics.iter().filter(|l| !l.text.is_empty()).collect();
+
+                if !non_empty.is_empty() {
+                    let active_idx = non_empty.iter().rposition(|l| l.t <= elapsed);
+                    let [nr, ng, nb] = st.accent;
+                    match active_idx {
+                        Some(cur_i) => {
+                            let before = (avail / 3).min(cur_i);
+                            let mut start = cur_i.saturating_sub(before);
+                            if start + avail > non_empty.len() {
+                                start = non_empty.len().saturating_sub(avail);
+                            }
+                            let end = (start + avail).min(non_empty.len());
+                            for (i, l) in non_empty[start..end].iter().enumerate() {
+                                let real_i = start + i;
+                                if real_i == cur_i {
+                                    lines.push(format!(
+                                        "\x1b[1;38;2;{nr};{ng};{nb}m-> {}\x1b[0m",
+                                        l.text
+                                    ));
+                                } else if real_i < cur_i {
+                                    lines.push(format!("\x1b[2m   {}\x1b[0m", l.text));
+                                } else {
+                                    lines.push(format!("\x1b[38;2;155;155;165m   {}\x1b[0m", l.text));
+                                }
+                            }
                         }
-                    })
-                    .collect();
-                lines.push(format!(
-                    "  {} {wave} {}",
-                    fmt_time(elapsed, true),
-                    fmt_time(dur, true)
-                ));
-            } else {
-                let bar_w = 28usize;
-                let filled = (pct * bar_w as f64).round() as usize;
-                let bar = format!(
-                    "{}●{}",
-                    "━".repeat(filled),
-                    "─".repeat(bar_w.saturating_sub(filled))
-                );
-                lines.push(format!(
-                    "  {} {bar} {}",
-                    fmt_time(elapsed, true),
-                    fmt_time(dur, true)
-                ));
-            }
-
-            let mut stats = vec![
-                format!("In:{:.1}%", pct * 100.0),
-                format!("-{}", fmt_time(rem, true)),
-                format!("Out:{out_samples}"),
-                format!("vol:{vol}%"),
-                format!("seek:{seek_step}s"),
-            ];
-            if let Some(hd) = st.headroom_db {
-                stats.push(format!(
-                    "{} Hd:{hd:.1} Clip:{}",
-                    render_vu_meter(st.vu_l, st.vu_r),
-                    st.clip_count
-                ));
-            }
-            lines.push(format!("  \x1b[2m{}\x1b[0m", stats.join("  ")));
-
-            if *show_lyrics {
-                lines.push(String::new());
-                if !st.lyrics.is_empty() {
-                    let mut cur = "";
-                    for l in &st.lyrics {
-                        if l.t <= elapsed {
-                            cur = &l.text;
-                        } else {
-                            break;
+                        None => {
+                            lines.push(format!("\x1b[1;38;2;{nr};{ng};{nb}m-> ♪\x1b[0m"));
+                            let rest = avail.saturating_sub(1);
+                            for l in non_empty.iter().take(rest) {
+                                lines.push(format!("\x1b[38;2;155;155;165m   {}\x1b[0m", l.text));
+                            }
                         }
-                    }
-                    if cur.is_empty() {
-                        lines.push("  \x1b[36m♪\x1b[0m".to_string());
-                    } else {
-                        lines.push(format!("  \x1b[3m\"{cur}\"\x1b[0m"));
                     }
                 } else if st.meta_loaded {
-                    lines.push("  \x1b[1;38;2;255;45;85mNot have lyric.\x1b[0m".to_string());
+                    lines.push("\x1b[1;38;2;255;45;85mNot have lyric.\x1b[0m".to_string());
                 } else {
-                    lines.push("  \x1b[2m♪\x1b[0m".to_string());
+                    let [nr, ng, nb] = st.accent;
+                    lines.push(format!("\x1b[1;38;2;{nr};{ng};{nb}m-> ♪\x1b[0m"));
+                }
+
+                if editing_seek {
+                    lines.push(String::new());
+                    lines.push(format!(
+                        "\x1b[36mSeek step (s):\x1b[0m {seek_input}_  \x1b[2m[Enter] OK  [Esc] Batal\x1b[0m"
+                    ));
+                }
+            } else {
+                let out_samples = fmt_samples(elapsed * st.meta.sample_rate_num);
+                let vol = volume_pct.load(Ordering::Relaxed);
+
+                lines.push(format!(
+                    "\x1b[1;36mhear\x1b[0m \x1b[2m[{}/{}] [{}]{}\x1b[0m",
+                    idx + 1,
+                    total,
+                    backend.as_str(),
+                    if is_paused { " PAUSED" } else { "" }
+                ));
+                lines.push(format!("  \x1b[1mTitle\x1b[0m      : {}", st.meta.title));
+                if let Some(a) = &st.meta.artist {
+                    lines.push(format!("  \x1b[1mArtist\x1b[0m     : {a}"));
+                }
+                if let Some(al) = &st.meta.album {
+                    let tr = st
+                        .meta
+                        .track
+                        .as_deref()
+                        .map(|t| format!(" (#{t})"))
+                        .unwrap_or_default();
+                    lines.push(format!("  \x1b[1mAlbum\x1b[0m      : {al}{tr}"));
+                }
+                if let Some(g) = &st.meta.genre {
+                    let yr = st
+                        .meta
+                        .year
+                        .as_deref()
+                        .map(|y| format!(" ({y})"))
+                        .unwrap_or_default();
+                    lines.push(format!("  \x1b[1mGenre\x1b[0m      : {g}{yr}"));
+                } else if let Some(y) = &st.meta.year {
+                    lines.push(format!("  \x1b[1mYear\x1b[0m       : {y}"));
+                }
+
+                let enc = if !st.meta.encoding.is_empty() {
+                    st.meta.encoding.as_str()
+                } else if !st.meta.codec.is_empty() {
+                    st.meta.codec.as_str()
+                } else {
+                    ext.as_str()
+                };
+                let fmt_parts: Vec<&str> = [
+                    ext.as_str(),
+                    enc,
+                    st.meta.sample_rate.as_str(),
+                    st.meta.bitrate.as_str(),
+                    st.meta.channels.as_str(),
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect();
+                lines.push(format!(
+                    "  \x1b[1mFormat\x1b[0m     : {}",
+                    fmt_parts.join(" · ")
+                ));
+                lines.push(format!(
+                    "  \x1b[1mFile Size\x1b[0m  : {}   \x1b[1mReplayGain\x1b[0m: {}",
+                    st.meta.file_size, st.meta.replay_gain
+                ));
+                if !st.palette.is_empty() {
+                    lines.push(format!(
+                        "  \x1b[1mPalette\x1b[0m    : {}",
+                        render_palette(&st.palette)
+                    ));
+                }
+                lines.push(String::new());
+
+                let t_left = fmt_time(elapsed, true);
+                let t_right = fmt_time(dur, true);
+                let overhead = 2 + t_left.len() + 1 + 1 + t_right.len();
+                let bar_target = max_w.saturating_sub(overhead).min(48);
+
+                if !no_viz && !st.waveform.is_empty() && bar_target >= 8 {
+                    let wave_bins = resample_waveform(&st.waveform, bar_target);
+                    let played_idx = (pct * wave_bins.len() as f64).round() as usize;
+                    let [ar, ag, ab] = st.accent;
+                    let wave: String = wave_bins
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| {
+                            let bi = ((v * BARS.len() as f32) as usize).min(BARS.len() - 1);
+                            if i < played_idx {
+                                format!("\x1b[38;2;{ar};{ag};{ab}m{}\x1b[0m", BARS[bi])
+                            } else {
+                                format!("\x1b[2m{}\x1b[0m", BARS[bi])
+                            }
+                        })
+                        .collect();
+                    lines.push(format!("  {t_left} {wave} {t_right}"));
+                } else {
+                    let bar_w = max_w.saturating_sub(overhead).clamp(4, 28);
+                    let filled = (pct * bar_w as f64).round() as usize;
+                    let bar = format!(
+                        "{}●{}",
+                        "━".repeat(filled),
+                        "─".repeat(bar_w.saturating_sub(filled))
+                    );
+                    lines.push(format!("  {t_left} {bar} {t_right}"));
+                }
+
+                let mut stats = vec![
+                    format!("In:{:.1}%", pct * 100.0),
+                    format!("-{}", fmt_time(rem, true)),
+                    format!("Out:{out_samples}"),
+                    format!("vol:{vol}%"),
+                    format!("seek:{seek_step}s"),
+                ];
+                if let Some(hd) = st.headroom_db {
+                    stats.push(format!(
+                        "{} Hd:{hd:.1} Clip:{}",
+                        render_vu_meter(st.vu_l, st.vu_r),
+                        st.clip_count
+                    ));
+                }
+                lines.push(format!("  \x1b[2m{}\x1b[0m", stats.join("  ")));
+
+                if *show_lyrics {
+                    lines.push(String::new());
+                    if !st.lyrics.is_empty() {
+                        let mut cur = "";
+                        for l in &st.lyrics {
+                            if l.t <= elapsed {
+                                cur = &l.text;
+                            } else {
+                                break;
+                            }
+                        }
+                        if cur.is_empty() {
+                            lines.push("  \x1b[36m♪\x1b[0m".to_string());
+                        } else {
+                            lines.push(format!("  \x1b[3m\"{cur}\"\x1b[0m"));
+                        }
+                    } else if st.meta_loaded {
+                        lines.push("  \x1b[1;38;2;255;45;85mNot have lyric.\x1b[0m".to_string());
+                    } else {
+                        lines.push("  \x1b[2m♪\x1b[0m".to_string());
+                    }
+                }
+
+                lines.push(String::new());
+                if editing_seek {
+                    lines.push(format!(
+                        "  \x1b[36mSeek step (s):\x1b[0m {seek_input}_  \x1b[2m[Enter] OK  [Esc] Batal\x1b[0m"
+                    ));
+                } else {
+                    lines.push(
+                        "\x1b[2m  [Space] Pause  [<-/->] Seek  [Ctrl+<-/->] Step  [+/-] Vol  [L/Ctrl+L] Lyrics  [P/N] Prev/Next  [Q] Quit\x1b[0m"
+                            .to_string(),
+                    );
                 }
             }
 
-            lines.push(String::new());
-            if editing_seek {
-                lines.push(format!(
-                    "  \x1b[36mSeek step (s):\x1b[0m {seek_input}_  \x1b[2m[Enter] OK  [Esc] Batal\x1b[0m"
-                ));
-            } else {
-                lines.push(
-                    "\x1b[2m  [Space] Pause  [<-/->] Seek  [Ctrl+<-/->] Step  [+/-] Vol  [L] Lyrics  [N] Next  [Q] Quit\x1b[0m"
-                        .to_string(),
-                );
+            if lines.len() > rows {
+                lines.truncate(rows);
             }
 
-            let frame = lines.join("\n");
-            if frame != *last_frame {
+            let mut rendered_lines = Vec::with_capacity(lines.len());
+            let mut new_widths = Vec::with_capacity(lines.len());
+            for line in &lines {
+                let (trunc, w) = truncate_ansi(line, max_w);
+                rendered_lines.push(trunc);
+                new_widths.push(w);
+            }
+
+            let frame = rendered_lines.join("\n");
+            if resized || frame != *last_frame {
                 *last_frame = frame;
-                let new_rows = count_visual_rows(&lines, cols);
+                *last_size = (cols, rows);
                 let mut out = String::from("\x1b[?2026h");
-                if *last_visual_rows > 0 {
-                    let up = (*last_visual_rows).min(rows.saturating_sub(1));
+                if !last_line_widths.is_empty() {
+                    let prev_rows: usize = last_line_widths
+                        .iter()
+                        .map(|&w| if w == 0 { 1 } else { (w - 1) / cols + 1 })
+                        .sum();
+                    let up = prev_rows.saturating_sub(1).min(rows.saturating_sub(1));
                     if up > 0 {
                         out.push_str(&format!("\x1b[{up}A\r"));
                     } else {
                         out.push('\r');
                     }
                 }
-                for line in &lines {
+                for (i, line) in rendered_lines.iter().enumerate() {
                     out.push_str(line);
-                    out.push_str("\x1b[K\n");
+                    out.push_str("\x1b[K");
+                    if i + 1 < rendered_lines.len() {
+                        out.push('\n');
+                    }
                 }
                 out.push_str("\x1b[J\x1b[?2026l");
-                *last_visual_rows = new_rows;
+                *last_line_widths = new_widths;
                 let mut stdout = io::stdout();
                 let _ = stdout.write_all(out.as_bytes());
                 let _ = stdout.flush();
@@ -1704,7 +1962,7 @@ fn play_track(
     stopped.store(true, Ordering::Relaxed);
     cur_gen.fetch_add(1, Ordering::Relaxed);
     procs.lock().unwrap().kill_all();
-    false
+    TrackAction::Next
 }
 
 fn main() {
@@ -1758,40 +2016,56 @@ fn main() {
     let no_viz = flags.contains("--no-viz");
     let do_loop = flags.contains("--loop");
     let mut show_lyrics = true;
+    let mut lyrics_only = false;
     let volume_pct = Arc::new(AtomicU32::new(100));
     let mut seek_step = 5u64;
-    let mut last_visual_rows = 0usize;
+    let mut last_line_widths = Vec::new();
     let mut last_frame = String::new();
+    let mut last_size = (0usize, 0usize);
 
     let _raw = RawGuard::enable();
     let stop_input = Arc::new(AtomicBool::new(false));
     let (key_tx, key_rx) = mpsc::channel();
     spawn_input_reader(key_tx, Arc::clone(&stop_input));
 
-    'outer: loop {
-        let total = queue.len();
-        for (idx, file) in queue.iter().enumerate() {
-            let can_next = idx + 1 < total || do_loop;
-            let should_quit = play_track(
-                backend,
-                file,
-                idx,
-                total,
-                no_viz,
-                can_next,
-                &mut show_lyrics,
-                Arc::clone(&volume_pct),
-                &mut seek_step,
-                &mut last_visual_rows,
-                &mut last_frame,
-                &key_rx,
-            );
-            if should_quit {
-                break 'outer;
+    let total = queue.len();
+    let mut idx = 0usize;
+    while idx < total {
+        let can_next = idx + 1 < total || do_loop;
+        match play_track(
+            backend,
+            &queue[idx],
+            idx,
+            total,
+            no_viz,
+            can_next,
+            &mut show_lyrics,
+            &mut lyrics_only,
+            Arc::clone(&volume_pct),
+            &mut seek_step,
+            &mut last_line_widths,
+            &mut last_frame,
+            &mut last_size,
+            &key_rx,
+        ) {
+            TrackAction::Quit => break,
+            TrackAction::Prev => {
+                if idx > 0 {
+                    idx -= 1;
+                } else if do_loop {
+                    idx = total - 1;
+                }
             }
-        }
-        if !do_loop {
-            break;
+            TrackAction::Next => {
+                idx += 1;
+                if idx >= total {
+                    if do_loop {
+                        idx = 0;
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
     }
 
