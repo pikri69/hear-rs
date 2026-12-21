@@ -1,0 +1,88 @@
+cd ~/projects/hear-rs
+mkdir -p .github/workflows
+cat <<'EOF' > .github/workflows/release.yml
+name: Release Android binary
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag rilis yang sudah ada (mis. v0.4.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cross-compile for Termux (aarch64-linux-android)
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK" ] && [ -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" ]; then
+            NDK=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk"/* | sort -V | tail -n 1)
+          fi
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "Android NDK tidak ditemukan di runner" >&2
+            exit 1
+          fi
+          BIN_DIR="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          LINKER="$BIN_DIR/aarch64-linux-android24-clang"
+          if [ ! -x "$LINKER" ]; then
+            LINKER=$(ls "$BIN_DIR"/aarch64-linux-android[0-9]*-clang | sort -V | head -n 1)
+          fi
+          echo "Using linker: $LINKER"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
+          cargo build --release --target aarch64-linux-android
+          cp target/aarch64-linux-android/release/hear hear-aarch64-linux-android
+          if [ -x "$BIN_DIR/llvm-strip" ]; then
+            "$BIN_DIR/llvm-strip" hear-aarch64-linux-android
+          fi
+          sha256sum hear-aarch64-linux-android > hear-aarch64-linux-android.sha256
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              hear-aarch64-linux-android \
+              hear-aarch64-linux-android.sha256 \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              hear-aarch64-linux-android \
+              hear-aarch64-linux-android.sha256 \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "hear $TAG" \
+              --generate-notes
+          fi
+EOF
