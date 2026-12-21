@@ -1,0 +1,1667 @@
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Mpv,
+    Pacat,
+    Aplay,
+    Play,
+    Ffplay,
+}
+
+impl Backend {
+    fn as_str(self) -> &'static str {
+        match self {
+            Backend::Mpv => "mpv",
+            Backend::Pacat => "pacat",
+            Backend::Aplay => "aplay",
+            Backend::Play => "play",
+            Backend::Ffplay => "ffplay",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Metadata {
+    title: String,
+    artist: Option<String>,
+    album: Option<String>,
+    track: Option<String>,
+    genre: Option<String>,
+    year: Option<String>,
+    codec: String,
+    encoding: String,
+    sample_rate: String,
+    sample_rate_num: f64,
+    bitrate: String,
+    channels: String,
+    replay_gain: String,
+    file_size: String,
+    duration: f64,
+    lyrics: String,
+}
+
+impl Metadata {
+    fn fallback(file: &str) -> Self {
+        let size = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+        let title = Path::new(file)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(file)
+            .to_string();
+        Self {
+            title,
+            artist: None,
+            album: None,
+            track: None,
+            genre: None,
+            year: None,
+            codec: String::new(),
+            encoding: String::new(),
+            sample_rate: String::new(),
+            sample_rate_num: 44100.0,
+            bitrate: String::new(),
+            channels: String::new(),
+            replay_gain: "off".to_string(),
+            file_size: fmt_bytes(size),
+            duration: 0.0,
+            lyrics: String::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LyricLine {
+    t: f64,
+    text: String,
+}
+
+#[derive(Clone, Copy)]
+struct PaletteEntry {
+    rgb: [u8; 3],
+    count: usize,
+}
+
+struct RawGuard;
+
+impl RawGuard {
+    fn enable() -> Self {
+        let _ = Command::new("stty")
+            .args(["-icanon", "-echo", "min", "0", "time", "0"])
+            .status();
+        let _ = io::stdout().write_all(b"\x1b[?25l");
+        let _ = io::stdout().flush();
+        Self
+    }
+}
+
+impl Drop for RawGuard {
+    fn drop(&mut self) {
+        let _ = io::stdout().write_all(b"\x1b[?2026l\x1b[?25h\n");
+        let _ = io::stdout().flush();
+        let _ = Command::new("stty").arg("sane").status();
+    }
+}
+
+#[derive(Clone)]
+struct TrackState {
+    meta: Metadata,
+    meta_loaded: bool,
+    palette: Vec<PaletteEntry>,
+    accent: [u8; 3],
+    lyrics: Vec<LyricLine>,
+    waveform: Vec<f32>,
+    vu_l: f32,
+    vu_r: f32,
+    headroom_db: Option<f32>,
+    clip_count: u64,
+}
+
+struct ActiveProcs {
+    ffmpeg: Option<Child>,
+    sink: Option<Child>,
+    ipc_path: PathBuf,
+}
+
+impl ActiveProcs {
+    fn new(ipc_path: PathBuf) -> Self {
+        Self {
+            ffmpeg: None,
+            sink: None,
+            ipc_path,
+        }
+    }
+
+    fn kill_all(&mut self) {
+        if let Some(mut p) = self.ffmpeg.take() {
+            let _ = p.kill();
+            let _ = p.wait();
+        }
+        if let Some(mut s) = self.sink.take() {
+            let _ = s.kill();
+            let _ = s.wait();
+        }
+        let _ = fs::remove_file(&self.ipc_path);
+    }
+}
+
+fn has_cmd(cmd: &str) -> bool {
+    Command::new("which")
+        .arg(cmd)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn detect_backend() -> Option<Backend> {
+    if has_cmd("mpv") {
+        Some(Backend::Mpv)
+    } else if has_cmd("pacat") {
+        Some(Backend::Pacat)
+    } else if has_cmd("aplay") {
+        Some(Backend::Aplay)
+    } else if has_cmd("play") {
+        Some(Backend::Play)
+    } else if has_cmd("ffplay") {
+        Some(Backend::Ffplay)
+    } else {
+        None
+    }
+}
+
+fn term_cols() -> usize {
+    if let Ok(out) = Command::new("stty").arg("size").output() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        if parts.len() == 2 {
+            if let Ok(cols) = parts[1].parse::<usize>() {
+                return cols.max(20);
+            }
+        }
+    }
+    env::var("COLUMNS")
+        .ok()
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(80)
+        .max(20)
+}
+
+fn strip_ansi_len(s: &str) -> usize {
+    let mut len = 0;
+    let mut in_esc = false;
+    for ch in s.chars() {
+        if in_esc {
+            if ch == 'm' {
+                in_esc = false;
+            }
+        } else if ch == '\x1b' {
+            in_esc = true;
+        } else {
+            len += 1;
+        }
+    }
+    len
+}
+
+fn count_visual_rows(lines: &[String], cols: usize) -> usize {
+    let mut rows = 0;
+    for line in lines {
+        for part in line.split('\n') {
+            let l = strip_ansi_len(part);
+            rows += (l + cols - 1).checked_div(cols).unwrap_or(1).max(1);
+        }
+    }
+    rows
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn fmt_samples(count: f64) -> String {
+    if count >= 1e6 {
+        format!("{:.2}M", count / 1e6)
+    } else if count >= 1e3 {
+        format!("{}k", (count / 1e3).round() as u64)
+    } else {
+        format!("{}", count.max(0.0) as u64)
+    }
+}
+
+fn fmt_time(sec: f64, show_cs: bool) -> String {
+    let clamped = sec.max(0.0);
+    let s = clamped.floor() as u64;
+    let m = s / 60;
+    let r = s % 60;
+    if !show_cs {
+        format!("{m:02}:{r:02}")
+    } else {
+        let cs = ((clamped - s as f64) * 100.0).floor().min(99.0) as u64;
+        format!("{m:02}:{r:02}.{cs:02}")
+    }
+}
+
+fn parse_duration(err: &str) -> f64 {
+    for line in err.lines() {
+        if let Some(pos) = line.find("Duration:") {
+            let rest = line[pos + 9..].trim_start();
+            let token = rest.split(',').next().unwrap_or("").trim();
+            let parts: Vec<&str> = token.split(':').collect();
+            if parts.len() == 3 {
+                let h: f64 = parts[0].parse().unwrap_or(0.0);
+                let m: f64 = parts[1].parse().unwrap_or(0.0);
+                let s: f64 = parts[2].parse().unwrap_or(0.0);
+                return h * 3600.0 + m * 60.0 + s;
+            }
+        }
+    }
+    0.0
+}
+
+fn get_duration(file: &str) -> f64 {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-i", file])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    match out {
+        Ok(o) => parse_duration(&String::from_utf8_lossy(&o.stderr)),
+        Err(_) => 0.0,
+    }
+}
+
+fn parse_metadata(err: &str, file: &str) -> Metadata {
+    let mut meta = Metadata::fallback(file);
+    meta.duration = parse_duration(err);
+
+    for line in err.lines() {
+        if let Some(pos) = line.find("bitrate:") {
+            let rest = line[pos + 8..].trim();
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 2 && parts[1].eq_ignore_ascii_case("kb/s") {
+                meta.bitrate = format!("{} {}", parts[0], parts[1]);
+            }
+        }
+        if line.contains("Stream #0:") && line.contains("Audio:") {
+            if let Some(pos) = line.find("Audio:") {
+                let after = line[pos + 6..].trim();
+                let segs: Vec<&str> = after.split(',').map(|s| s.trim()).collect();
+                if let Some(first) = segs.first() {
+                    if let Some(codec) = first.split_whitespace().next() {
+                        meta.codec = codec.to_uppercase();
+                    }
+                }
+                for seg in &segs[1..] {
+                    if seg.ends_with("Hz") {
+                        if let Some(num_str) = seg.split_whitespace().next() {
+                            if let Ok(sr) = num_str.parse::<u32>() {
+                                meta.sample_rate_num = sr as f64;
+                                meta.sample_rate = format!("{sr} Hz");
+                            }
+                        }
+                    } else if meta.channels.is_empty()
+                        && (seg.contains("mono")
+                            || seg.contains("stereo")
+                            || seg.contains("channels")
+                            || seg.contains(".1"))
+                    {
+                        meta.channels = (*seg).to_string();
+                    } else if meta.encoding.is_empty() && !meta.channels.is_empty() {
+                        let fmt_tok = seg.split_whitespace().next().unwrap_or(seg);
+                        meta.encoding = format!("{} ({})", meta.codec, fmt_tok);
+                    }
+                }
+                if meta.encoding.is_empty() && !meta.codec.is_empty() {
+                    meta.encoding = meta.codec.clone();
+                }
+            }
+        }
+    }
+
+    let mut in_meta = false;
+    let mut last_key = String::new();
+    for line in err.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Metadata:" {
+            in_meta = true;
+            continue;
+        }
+        if in_meta
+            && (trimmed.starts_with("Duration:")
+                || trimmed.starts_with("Stream #")
+                || trimmed.starts_with("Chapter #")
+                || trimmed.starts_with("Program "))
+        {
+            in_meta = false;
+            continue;
+        }
+        if !in_meta {
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix(':') {
+            if last_key.starts_with("lyrics") || last_key == "uslt" || last_key == "sylt" {
+                meta.lyrics.push('\n');
+                meta.lyrics.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+                continue;
+            }
+        }
+
+        if let Some((k_raw, v_raw)) = line.split_once(':') {
+            let k = k_raw.trim().to_lowercase();
+            let v = v_raw.trim();
+            if k.is_empty() {
+                continue;
+            }
+            last_key = k.clone();
+            match k.as_str() {
+                "title" if meta.title == Metadata::fallback(file).title => {
+                    if !v.is_empty() {
+                        meta.title = v.to_string();
+                    }
+                }
+                "artist" if meta.artist.is_none() => meta.artist = Some(v.to_string()),
+                "album" if meta.album.is_none() => meta.album = Some(v.to_string()),
+                "track" if meta.track.is_none() => meta.track = Some(v.to_string()),
+                "genre" if meta.genre.is_none() => meta.genre = Some(v.to_string()),
+                "date" | "year" if meta.year.is_none() => {
+                    meta.year = Some(v.chars().take(4).collect());
+                }
+                "replaygain_track_gain" => meta.replay_gain = v.to_string(),
+                _ if k.starts_with("lyrics") || k == "uslt" || k == "sylt" => {
+                    if !meta.lyrics.is_empty() {
+                        meta.lyrics.push('\n');
+                    }
+                    meta.lyrics.push_str(v);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    meta
+}
+
+fn fetch_metadata(file: &str) -> Metadata {
+    match Command::new("ffmpeg")
+        .args(["-hide_banner", "-i", file])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) => parse_metadata(&String::from_utf8_lossy(&out.stderr), file),
+        Err(_) => Metadata::fallback(file),
+    }
+}
+
+fn dist_sq(a: [u8; 3], b: [u8; 3]) -> i64 {
+    let dr = a[0] as i64 - b[0] as i64;
+    let dg = a[1] as i64 - b[1] as i64;
+    let db = a[2] as i64 - b[2] as i64;
+    dr * dr + dg * dg + db * db
+}
+
+fn fetch_palette(file: &str, k: usize) -> Vec<PaletteEntry> {
+    let out = match Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-i", file, "-an", "-sn", "-dn", "-vf", "scale=32:32", "-f", "rawvideo",
+            "-pix_fmt", "rgb24", "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+
+    let buf = out.stdout;
+    if buf.len() < 3 * k {
+        return Vec::new();
+    }
+
+    let pixels: Vec<[u8; 3]> = buf.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let mut centroids = vec![pixels[0]];
+    while centroids.len() < k {
+        let mut best_px = pixels[0];
+        let mut best_d = -1i64;
+        for &p in &pixels {
+            let min_d = centroids.iter().map(|&c| dist_sq(p, c)).min().unwrap_or(0);
+            if min_d > best_d {
+                best_d = min_d;
+                best_px = p;
+            }
+        }
+        centroids.push(best_px);
+    }
+
+    let mut counts = vec![0usize; k];
+    for _ in 0..8 {
+        let mut sums = vec![[0u64; 3]; k];
+        counts.fill(0);
+        for &p in &pixels {
+            let mut idx = 0;
+            let mut best = i64::MAX;
+            for (j, &c) in centroids.iter().enumerate() {
+                let d = dist_sq(p, c);
+                if d < best {
+                    best = d;
+                    idx = j;
+                }
+            }
+            sums[idx][0] += p[0] as u64;
+            sums[idx][1] += p[1] as u64;
+            sums[idx][2] += p[2] as u64;
+            counts[idx] += 1;
+        }
+        for j in 0..k {
+            if counts[j] > 0 {
+                centroids[j] = [
+                    (sums[j][0] / counts[j] as u64) as u8,
+                    (sums[j][1] / counts[j] as u64) as u8,
+                    (sums[j][2] / counts[j] as u64) as u8,
+                ];
+            }
+        }
+    }
+
+    let mut res: Vec<PaletteEntry> = centroids
+        .into_iter()
+        .zip(counts)
+        .filter(|(_, c)| *c > 0)
+        .map(|(rgb, count)| PaletteEntry { rgb, count })
+        .collect();
+    res.sort_by(|a, b| b.count.cmp(&a.count));
+    res
+}
+
+fn pick_accent(palette: &[PaletteEntry]) -> [u8; 3] {
+    if palette.is_empty() {
+        return [56, 189, 248];
+    }
+    palette
+        .iter()
+        .max_by(|a, b| {
+            let la = a.rgb[0] as f32 * 0.299 + a.rgb[1] as f32 * 0.587 + a.rgb[2] as f32 * 0.114;
+            let lb = b.rgb[0] as f32 * 0.299 + b.rgb[1] as f32 * 0.587 + b.rgb[2] as f32 * 0.114;
+            la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|e| e.rgb)
+        .unwrap_or([56, 189, 248])
+}
+
+fn render_palette(palette: &[PaletteEntry]) -> String {
+    let blocks: String = palette
+        .iter()
+        .map(|p| format!("\x1b[48;2;{};{};{}m    \x1b[0m", p.rgb[0], p.rgb[1], p.rgb[2]))
+        .collect();
+    let hexes: Vec<String> = palette
+        .iter()
+        .map(|p| format!("\x1b[2m#{:02x}{:02x}{:02x}\x1b[0m", p.rgb[0], p.rgb[1], p.rgb[2]))
+        .collect();
+    format!("{blocks}  {}", hexes.join(" "))
+}
+
+fn fetch_waveform(file: &str, bars: usize) -> Vec<f32> {
+    let out = match Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-i", file, "-vn", "-sn", "-dn", "-ac", "1", "-ar", "500", "-f", "s16le",
+            "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(o) if o.status.success() => o.stdout,
+        _ => return Vec::new(),
+    };
+
+    if out.len() < bars * 2 {
+        return vec![0.15; bars];
+    }
+
+    let samples: Vec<f32> = out
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+        .collect();
+    let bucket = (samples.len() / bars).max(1);
+    let mut peaks = Vec::with_capacity(bars);
+    let mut max_peak = 0.001f32;
+
+    for b in 0..bars {
+        let start = b * bucket;
+        let end = (start + bucket).min(samples.len());
+        let mut sum_sq = 0.0f32;
+        let count = end.saturating_sub(start);
+        for &v in &samples[start..end] {
+            sum_sq += v * v;
+        }
+        let rms = if count > 0 {
+            (sum_sq / count as f32).sqrt()
+        } else {
+            0.0
+        };
+        if rms > max_peak {
+            max_peak = rms;
+        }
+        peaks.push(rms);
+    }
+
+    peaks
+        .into_iter()
+        .map(|p| (p / max_peak).clamp(0.08, 1.0))
+        .collect()
+}
+
+fn load_lyrics(file: &str, embedded: &str) -> Vec<LyricLine> {
+    let lrc_path = Path::new(file).with_extension("lrc");
+    let raw = if lrc_path.is_file() {
+        fs::read_to_string(lrc_path).unwrap_or_default()
+    } else {
+        embedded.to_string()
+    };
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut times = Vec::new();
+        let mut rest = line;
+        let mut clean_text = String::new();
+        while let Some(open) = rest.find('[') {
+            clean_text.push_str(&rest[..open]);
+            if let Some(close) = rest[open..].find(']') {
+                let tag = &rest[open + 1..open + close];
+                if let Some((mm, ss)) = tag.split_once(':') {
+                    if let (Ok(m), Ok(s)) = (mm.parse::<f64>(), ss.parse::<f64>()) {
+                        times.push(m * 60.0 + s);
+                    } else {
+                        clean_text.push_str(&rest[open..open + close + 1]);
+                    }
+                } else {
+                    clean_text.push_str(&rest[open..open + close + 1]);
+                }
+                rest = &rest[open + close + 1..];
+            } else {
+                clean_text.push_str(&rest[open..]);
+                rest = "";
+                break;
+            }
+        }
+        clean_text.push_str(rest);
+        let text = clean_text.trim().to_string();
+        for t in times {
+            out.push(LyricLine { t, text: text.clone() });
+        }
+    }
+    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+fn render_vu_meter(peak_l: f32, peak_r: f32) -> String {
+    let w = 5usize;
+    let fill_l = (peak_l * w as f32).round().clamp(0.0, w as f32) as usize;
+    let fill_r = (peak_r * w as f32).round().clamp(0.0, w as f32) as usize;
+    let left_clip = if peak_l >= 0.99 { '!' } else { ' ' };
+    let right_clip = if peak_r >= 0.99 { '!' } else { ' ' };
+    format!(
+        "[{}{}{}|{}{}{}]",
+        left_clip,
+        " ".repeat(w - fill_l),
+        "=".repeat(fill_l),
+        "=".repeat(fill_r),
+        " ".repeat(w - fill_r),
+        right_clip
+    )
+}
+
+fn send_mpv_cmd(ipc_path: &Path, json_cmd: &str) {
+    if !ipc_path.exists() {
+        return;
+    }
+    if let Ok(mut stream) = UnixStream::connect(ipc_path) {
+        let _ = writeln!(stream, "{json_cmd}");
+        let _ = stream.flush();
+    }
+}
+
+enum KeyEvent {
+    Char(char),
+    Space,
+    Enter,
+    Esc,
+    Backspace,
+    Left,
+    Right,
+    CtrlLeft,
+    CtrlRight,
+    CtrlC,
+}
+
+fn spawn_input_reader(tx: mpsc::Sender<KeyEvent>, stop: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        let mut stdin = io::stdin();
+        let mut buf = [0u8; 16];
+        while !stop.load(Ordering::Relaxed) {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    thread::sleep(Duration::from_millis(12));
+                }
+                Ok(n) => {
+                    let slice = &buf[..n];
+                    if slice == [3] {
+                        let _ = tx.send(KeyEvent::CtrlC);
+                    } else if slice == [b' '] {
+                        let _ = tx.send(KeyEvent::Space);
+                    } else if slice == [b'\r'] || slice == [b'\n'] {
+                        let _ = tx.send(KeyEvent::Enter);
+                    } else if slice == [127] || slice == [8] {
+                        let _ = tx.send(KeyEvent::Backspace);
+                    } else if slice == [27] {
+                        let _ = tx.send(KeyEvent::Esc);
+                    } else if slice.starts_with(b"\x1b[1;5C") || slice.starts_with(b"\x1bOC") {
+                        let _ = tx.send(KeyEvent::CtrlRight);
+                    } else if slice.starts_with(b"\x1b[1;5D") || slice.starts_with(b"\x1bOD") {
+                        let _ = tx.send(KeyEvent::CtrlLeft);
+                    } else if slice.starts_with(b"\x1b[C") {
+                        let _ = tx.send(KeyEvent::Right);
+                    } else if slice.starts_with(b"\x1b[D") {
+                        let _ = tx.send(KeyEvent::Left);
+                    } else {
+                        for &b in slice {
+                            if b.is_ascii_graphic() {
+                                let _ = tx.send(KeyEvent::Char(b as char));
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(12));
+                }
+            }
+        }
+    });
+}
+
+fn sort_queue(mut list: Vec<String>, mode: Option<&str>) -> Vec<String> {
+    let Some(m) = mode else {
+        return list;
+    };
+    match m {
+        "az" | "a-z" | "asc" => {
+            list.sort_by(|a, b| {
+                let na = Path::new(a)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(a)
+                    .to_lowercase();
+                let nb = Path::new(b)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(b)
+                    .to_lowercase();
+                na.cmp(&nb)
+            });
+        }
+        "za" | "z-a" | "desc" => {
+            list.sort_by(|a, b| {
+                let na = Path::new(a)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(a)
+                    .to_lowercase();
+                let nb = Path::new(b)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(b)
+                    .to_lowercase();
+                nb.cmp(&na)
+            });
+        }
+        "longest" | "dur-desc" | "terlama" => {
+            println!("\x1b[2mSorting {} tracks by duration (longest)...\x1b[0m", list.len());
+            let mut cached: Vec<(String, f64)> =
+                list.into_iter().map(|f| {
+                    let d = get_duration(&f);
+                    (f, d)
+                }).collect();
+            cached.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            return cached.into_iter().map(|(f, _)| f).collect();
+        }
+        "shortest" | "dur-asc" | "terpendek" => {
+            println!("\x1b[2mSorting {} tracks by duration (shortest)...\x1b[0m", list.len());
+            let mut cached: Vec<(String, f64)> =
+                list.into_iter().map(|f| {
+                    let d = get_duration(&f);
+                    (f, d)
+                }).collect();
+            cached.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            return cached.into_iter().map(|(f, _)| f).collect();
+        }
+        _ => {}
+    }
+    list
+}
+
+fn shuffle_vec(list: &mut [String]) {
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e3779b97f4a7c15);
+    for i in (1..list.len()).rev() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let j = (seed as usize) % (i + 1);
+        list.swap(i, j);
+    }
+}
+
+fn start_playback(
+    backend: Backend,
+    file: &str,
+    offset: f64,
+    volume_pct: Arc<AtomicU32>,
+    procs: Arc<Mutex<ActiveProcs>>,
+    state: Arc<Mutex<TrackState>>,
+    stopped: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    generation: u64,
+    cur_gen: Arc<AtomicU64>,
+    done_tx: mpsc::Sender<u64>,
+) {
+    let ipc_path = {
+        let mut p = procs.lock().unwrap();
+        p.kill_all();
+        p.ipc_path.clone()
+    };
+
+    match backend {
+        Backend::Mpv => {
+            let vol = volume_pct.load(Ordering::Relaxed);
+            if let Ok(child) = Command::new("mpv")
+                .args([
+                    "--no-video",
+                    "--really-quiet",
+                    &format!("--input-ipc-server={}", ipc_path.display()),
+                    &format!("--start={offset}"),
+                    &format!("--volume={vol}"),
+                    file,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                procs.lock().unwrap().sink = Some(child);
+                thread::spawn(move || {
+                    loop {
+                        thread::sleep(Duration::from_millis(80));
+                        if stopped.load(Ordering::Relaxed)
+                            || cur_gen.load(Ordering::Relaxed) != generation
+                        {
+                            break;
+                        }
+                        let exited = {
+                            let mut p = procs.lock().unwrap();
+                            match p.sink.as_mut() {
+                                Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
+                                None => true,
+                            }
+                        };
+                        if exited && !paused.load(Ordering::Relaxed) {
+                            let _ = done_tx.send(generation);
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+        Backend::Ffplay => {
+            let vol = volume_pct.load(Ordering::Relaxed).min(100);
+            if let Ok(child) = Command::new("ffplay")
+                .args([
+                    "-nodisp",
+                    "-autoexit",
+                    "-loglevel",
+                    "quiet",
+                    "-volume",
+                    &vol.to_string(),
+                    "-ss",
+                    &offset.to_string(),
+                    file,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                procs.lock().unwrap().sink = Some(child);
+                thread::spawn(move || {
+                    loop {
+                        thread::sleep(Duration::from_millis(80));
+                        if stopped.load(Ordering::Relaxed)
+                            || cur_gen.load(Ordering::Relaxed) != generation
+                        {
+                            break;
+                        }
+                        let exited = {
+                            let mut p = procs.lock().unwrap();
+                            match p.sink.as_mut() {
+                                Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
+                                None => true,
+                            }
+                        };
+                        if exited && !paused.load(Ordering::Relaxed) {
+                            let _ = done_tx.send(generation);
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+        Backend::Pacat | Backend::Aplay | Backend::Play => {
+            let mut ffmpeg = match Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-re",
+                    "-ss",
+                    &offset.to_string(),
+                    "-i",
+                    file,
+                    "-vn",
+                    "-f",
+                    "s16le",
+                    "-acodec",
+                    "pcm_s16le",
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+
+            let mut sink = match backend {
+                Backend::Pacat => Command::new("pacat")
+                    .args([
+                        "--format=s16le",
+                        "--rate=44100",
+                        "--channels=2",
+                        "--latency-msec=40",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn(),
+                Backend::Aplay => Command::new("aplay")
+                    .args([
+                        "-f",
+                        "S16_LE",
+                        "-r",
+                        "44100",
+                        "-c",
+                        "2",
+                        "-q",
+                        "--buffer-time=50000",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn(),
+                _ => Command::new("play")
+                    .args([
+                        "-t", "raw", "-e", "signed", "-b", "16", "-r", "44100", "-c", "2",
+                        "--buffer", "4096", "-q", "-",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn(),
+            };
+
+            let Ok(mut sink_child) = sink else {
+                let _ = ffmpeg.kill();
+                let _ = ffmpeg.wait();
+                return;
+            };
+
+            let mut ff_out = ffmpeg.stdout.take();
+            let mut sink_in = sink_child.stdin.take();
+
+            {
+                let mut p = procs.lock().unwrap();
+                p.ffmpeg = Some(ffmpeg);
+                p.sink = Some(sink_child);
+            }
+
+            thread::spawn(move || {
+                let Some(mut reader) = ff_out.take() else {
+                    return;
+                };
+                let Some(mut writer) = sink_in.take() else {
+                    return;
+                };
+
+                let mut buf = [0u8; 4096];
+                let mut rem = Vec::<u8>::with_capacity(8);
+
+                loop {
+                    if stopped.load(Ordering::Relaxed)
+                        || cur_gen.load(Ordering::Relaxed) != generation
+                        || paused.load(Ordering::Relaxed)
+                    {
+                        break;
+                    }
+                    let n = match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+
+                    rem.extend_from_slice(&buf[..n]);
+                    let aligned = rem.len() - (rem.len() % 4);
+                    if aligned == 0 {
+                        continue;
+                    }
+
+                    let vol_pct = volume_pct.load(Ordering::Relaxed);
+                    let mut max_l = 0.0f32;
+                    let mut max_r = 0.0f32;
+                    let mut clips = 0u64;
+
+                    for frame in rem[..aligned].chunks_exact_mut(4) {
+                        let mut l = i16::from_le_bytes([frame[0], frame[1]]) as i32;
+                        let mut r = i16::from_le_bytes([frame[2], frame[3]]) as i32;
+                        if vol_pct != 100 {
+                            l = (l * vol_pct as i32) / 100;
+                            r = (r * vol_pct as i32) / 100;
+                            if l > 32767 {
+                                l = 32767;
+                                clips += 1;
+                            } else if l < -32768 {
+                                l = -32768;
+                                clips += 1;
+                            }
+                            if r > 32767 {
+                                r = 32767;
+                                clips += 1;
+                            } else if r < -32768 {
+                                r = -32768;
+                                clips += 1;
+                            }
+                            let lb = (l as i16).to_le_bytes();
+                            let rb = (r as i16).to_le_bytes();
+                            frame[0] = lb[0];
+                            frame[1] = lb[1];
+                            frame[2] = rb[0];
+                            frame[3] = rb[1];
+                        }
+                        let al = l.unsigned_abs() as f32 / 32768.0;
+                        let ar = r.unsigned_abs() as f32 / 32768.0;
+                        if al > max_l {
+                            max_l = al;
+                        }
+                        if ar > max_r {
+                            max_r = ar;
+                        }
+                    }
+
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.vu_l = max_l;
+                        st.vu_r = max_r;
+                        let peak = max_l.max(max_r).max(0.0001);
+                        st.headroom_db = Some((-20.0 * peak.log10()).max(0.0));
+                        st.clip_count += clips;
+                    }
+
+                    if writer.write_all(&rem[..aligned]).is_err() {
+                        break;
+                    }
+                    rem.drain(..aligned);
+                }
+
+                drop(writer);
+                if !stopped.load(Ordering::Relaxed)
+                    && cur_gen.load(Ordering::Relaxed) == generation
+                    && !paused.load(Ordering::Relaxed)
+                {
+                    let _ = done_tx.send(generation);
+                }
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn play_track(
+    backend: Backend,
+    file: &str,
+    idx: usize,
+    total: usize,
+    no_viz: bool,
+    can_next: bool,
+    show_lyrics: &mut bool,
+    volume_pct: Arc<AtomicU32>,
+    seek_step: &mut u64,
+    last_visual_rows: &mut usize,
+    last_frame: &mut String,
+    key_rx: &mpsc::Receiver<KeyEvent>,
+) -> bool {
+    let ext = Path::new(file)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_uppercase();
+    let ipc_path = env::temp_dir().join(format!("hear-mpv-{}.sock", std::process::id()));
+
+    let state = Arc::new(Mutex::new(TrackState {
+        meta: Metadata::fallback(file),
+        meta_loaded: false,
+        palette: Vec::new(),
+        accent: [56, 189, 248],
+        lyrics: load_lyrics(file, ""),
+        waveform: Vec::new(),
+        vu_l: 0.0,
+        vu_r: 0.0,
+        headroom_db: None,
+        clip_count: 0,
+    }));
+
+    let procs = Arc::new(Mutex::new(ActiveProcs::new(ipc_path.clone())));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
+    let cur_gen = Arc::new(AtomicU64::new(1));
+    let (done_tx, done_rx) = mpsc::channel::<u64>();
+
+    // Background metadata, palette, waveform extraction
+    {
+        let st = Arc::clone(&state);
+        let f = file.to_string();
+        let stop = Arc::clone(&stopped);
+        thread::spawn(move || {
+            let m = fetch_metadata(&f);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut s = st.lock().unwrap();
+            let emb = m.lyrics.clone();
+            s.meta = m;
+            s.meta_loaded = true;
+            if s.lyrics.is_empty() && !emb.is_empty() {
+                s.lyrics = load_lyrics(&f, &emb);
+            }
+        });
+    }
+    {
+        let st = Arc::clone(&state);
+        let f = file.to_string();
+        let stop = Arc::clone(&stopped);
+        thread::spawn(move || {
+            let p = fetch_palette(&f, 4);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let acc = pick_accent(&p);
+            let mut s = st.lock().unwrap();
+            s.palette = p;
+            s.accent = acc;
+        });
+    }
+    if !no_viz {
+        let st = Arc::clone(&state);
+        let f = file.to_string();
+        let stop = Arc::clone(&stopped);
+        thread::spawn(move || {
+            let w = fetch_waveform(&f, 44);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            st.lock().unwrap().waveform = w;
+        });
+    }
+
+    let mut offset = 0.0f64;
+    let mut started_at = Instant::now();
+    let mut editing_seek = false;
+    let mut seek_input = String::new();
+    let mut quit = false;
+
+    start_playback(
+        backend,
+        file,
+        offset,
+        Arc::clone(&volume_pct),
+        Arc::clone(&procs),
+        Arc::clone(&state),
+        Arc::clone(&stopped),
+        Arc::clone(&paused),
+        1,
+        Arc::clone(&cur_gen),
+        done_tx.clone(),
+    );
+
+    let mut last_render = Instant::now() - Duration::from_millis(100);
+
+    loop {
+        if let Ok(gen) = done_rx.try_recv() {
+            if gen == cur_gen.load(Ordering::Relaxed) && !paused.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+
+        while let Ok(ev) = key_rx.try_recv() {
+            if editing_seek {
+                match ev {
+                    KeyEvent::Esc => {
+                        editing_seek = false;
+                        seek_input.clear();
+                    }
+                    KeyEvent::Enter => {
+                        if let Ok(v) = seek_input.parse::<u64>() {
+                            if v > 0 {
+                                *seek_step = v;
+                            }
+                        }
+                        editing_seek = false;
+                        seek_input.clear();
+                    }
+                    KeyEvent::Backspace => {
+                        seek_input.pop();
+                    }
+                    KeyEvent::Char(c) if c.is_ascii_digit() && seek_input.len() < 4 => {
+                        seek_input.push(c);
+                    }
+                    KeyEvent::CtrlC => {
+                        quit = true;
+                    }
+                    _ => {}
+                }
+                last_render = Instant::now() - Duration::from_millis(100);
+                continue;
+            }
+
+            match ev {
+                KeyEvent::CtrlC | KeyEvent::Char('q') | KeyEvent::Char('Q') => {
+                    quit = true;
+                }
+                KeyEvent::Space => {
+                    let is_paused = paused.load(Ordering::Relaxed);
+                    if is_paused {
+                        paused.store(false, Ordering::Relaxed);
+                        started_at = Instant::now();
+                        if backend == Backend::Mpv {
+                            send_mpv_cmd(&ipc_path, r#"{"command":["set_property","pause",false]}"#);
+                        } else {
+                            let g = cur_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                            start_playback(
+                                backend,
+                                file,
+                                offset,
+                                Arc::clone(&volume_pct),
+                                Arc::clone(&procs),
+                                Arc::clone(&state),
+                                Arc::clone(&stopped),
+                                Arc::clone(&paused),
+                                g,
+                                Arc::clone(&cur_gen),
+                                done_tx.clone(),
+                            );
+                        }
+                    } else {
+                        offset += started_at.elapsed().as_secs_f64();
+                        paused.store(true, Ordering::Relaxed);
+                        if backend == Backend::Mpv {
+                            send_mpv_cmd(&ipc_path, r#"{"command":["set_property","pause",true]}"#);
+                        } else {
+                            cur_gen.fetch_add(1, Ordering::Relaxed);
+                            procs.lock().unwrap().kill_all();
+                        }
+                    }
+                    last_render = Instant::now() - Duration::from_millis(100);
+                }
+                KeyEvent::CtrlLeft | KeyEvent::CtrlRight => {
+                    editing_seek = true;
+                    seek_input.clear();
+                    last_render = Instant::now() - Duration::from_millis(100);
+                }
+                KeyEvent::Left | KeyEvent::Right => {
+                    let delta = if matches!(ev, KeyEvent::Right) {
+                        *seek_step as f64
+                    } else {
+                        -(*seek_step as f64)
+                    };
+                    let cur = if paused.load(Ordering::Relaxed) {
+                        offset
+                    } else {
+                        offset + started_at.elapsed().as_secs_f64()
+                    };
+                    let dur = state.lock().unwrap().meta.duration;
+                    offset = if dur > 0.0 {
+                        (cur + delta).clamp(0.0, dur)
+                    } else {
+                        (cur + delta).max(0.0)
+                    };
+                    started_at = Instant::now();
+                    if backend == Backend::Mpv {
+                        send_mpv_cmd(
+                            &ipc_path,
+                            &format!(r#"{{"command":["seek",{delta},"relative"]}}"#),
+                        );
+                    } else if !paused.load(Ordering::Relaxed) {
+                        let g = cur_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                        start_playback(
+                            backend,
+                            file,
+                            offset,
+                            Arc::clone(&volume_pct),
+                            Arc::clone(&procs),
+                            Arc::clone(&state),
+                            Arc::clone(&stopped),
+                            Arc::clone(&paused),
+                            g,
+                            Arc::clone(&cur_gen),
+                            done_tx.clone(),
+                        );
+                    }
+                    last_render = Instant::now() - Duration::from_millis(100);
+                }
+                KeyEvent::Char('+') | KeyEvent::Char('=') => {
+                    let v = (volume_pct.load(Ordering::Relaxed) + 10).min(200);
+                    volume_pct.store(v, Ordering::Relaxed);
+                    if backend == Backend::Mpv {
+                        send_mpv_cmd(
+                            &ipc_path,
+                            &format!(r#"{{"command":["set_property","volume",{v}]}}"#),
+                        );
+                    } else if backend == Backend::Ffplay && !paused.load(Ordering::Relaxed) {
+                        offset += started_at.elapsed().as_secs_f64();
+                        started_at = Instant::now();
+                        let g = cur_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                        start_playback(
+                            backend,
+                            file,
+                            offset,
+                            Arc::clone(&volume_pct),
+                            Arc::clone(&procs),
+                            Arc::clone(&state),
+                            Arc::clone(&stopped),
+                            Arc::clone(&paused),
+                            g,
+                            Arc::clone(&cur_gen),
+                            done_tx.clone(),
+                        );
+                    }
+                    last_render = Instant::now() - Duration::from_millis(100);
+                }
+                KeyEvent::Char('-') | KeyEvent::Char('_') => {
+                    let v = volume_pct.load(Ordering::Relaxed).saturating_sub(10);
+                    volume_pct.store(v, Ordering::Relaxed);
+                    if backend == Backend::Mpv {
+                        send_mpv_cmd(
+                            &ipc_path,
+                            &format!(r#"{{"command":["set_property","volume",{v}]}}"#),
+                        );
+                    } else if backend == Backend::Ffplay && !paused.load(Ordering::Relaxed) {
+                        offset += started_at.elapsed().as_secs_f64();
+                        started_at = Instant::now();
+                        let g = cur_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                        start_playback(
+                            backend,
+                            file,
+                            offset,
+                            Arc::clone(&volume_pct),
+                            Arc::clone(&procs),
+                            Arc::clone(&state),
+                            Arc::clone(&stopped),
+                            Arc::clone(&paused),
+                            g,
+                            Arc::clone(&cur_gen),
+                            done_tx.clone(),
+                        );
+                    }
+                    last_render = Instant::now() - Duration::from_millis(100);
+                }
+                KeyEvent::Char('l') | KeyEvent::Char('L') => {
+                    *show_lyrics = !*show_lyrics;
+                    last_render = Instant::now() - Duration::from_millis(100);
+                }
+                KeyEvent::Char('n') | KeyEvent::Char('N') if can_next => {
+                    stopped.store(true, Ordering::Relaxed);
+                    cur_gen.fetch_add(1, Ordering::Relaxed);
+                    procs.lock().unwrap().kill_all();
+                    return false;
+                }
+                _ => {}
+            }
+        }
+
+        if quit {
+            stopped.store(true, Ordering::Relaxed);
+            cur_gen.fetch_add(1, Ordering::Relaxed);
+            procs.lock().unwrap().kill_all();
+            return true;
+        }
+
+        if last_render.elapsed() >= Duration::from_millis(50) {
+            last_render = Instant::now();
+            let is_paused = paused.load(Ordering::Relaxed);
+            let elapsed = if is_paused {
+                offset
+            } else {
+                offset + started_at.elapsed().as_secs_f64()
+            };
+            let st = state.lock().unwrap().clone();
+            let dur = st.meta.duration;
+            let rem = if dur > 0.0 { (dur - elapsed).max(0.0) } else { 0.0 };
+            let pct = if dur > 0.0 {
+                (elapsed / dur).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let out_samples = fmt_samples(elapsed * st.meta.sample_rate_num);
+            let vol = volume_pct.load(Ordering::Relaxed);
+
+            let mut lines = Vec::new();
+            lines.push(format!(
+                "\x1b[1;36mhear\x1b[0m \x1b[2m[{}/{}] [{}]{}\x1b[0m",
+                idx + 1,
+                total,
+                backend.as_str(),
+                if is_paused { " PAUSED" } else { "" }
+            ));
+            lines.push(format!("  \x1b[1mTitle\x1b[0m      : {}", st.meta.title));
+            if let Some(a) = &st.meta.artist {
+                lines.push(format!("  \x1b[1mArtist\x1b[0m     : {a}"));
+            }
+            if let Some(al) = &st.meta.album {
+                let tr = st
+                    .meta
+                    .track
+                    .as_deref()
+                    .map(|t| format!(" (#{t})"))
+                    .unwrap_or_default();
+                lines.push(format!("  \x1b[1mAlbum\x1b[0m      : {al}{tr}"));
+            }
+            if let Some(g) = &st.meta.genre {
+                let yr = st
+                    .meta
+                    .year
+                    .as_deref()
+                    .map(|y| format!(" ({y})"))
+                    .unwrap_or_default();
+                lines.push(format!("  \x1b[1mGenre\x1b[0m      : {g}{yr}"));
+            } else if let Some(y) = &st.meta.year {
+                lines.push(format!("  \x1b[1mYear\x1b[0m       : {y}"));
+            }
+
+            let enc = if !st.meta.encoding.is_empty() {
+                st.meta.encoding.as_str()
+            } else if !st.meta.codec.is_empty() {
+                st.meta.codec.as_str()
+            } else {
+                ext.as_str()
+            };
+            let fmt_parts: Vec<&str> = [
+                ext.as_str(),
+                enc,
+                st.meta.sample_rate.as_str(),
+                st.meta.bitrate.as_str(),
+                st.meta.channels.as_str(),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+            lines.push(format!(
+                "  \x1b[1mFormat\x1b[0m     : {}",
+                fmt_parts.join(" · ")
+            ));
+            lines.push(format!(
+                "  \x1b[1mFile Size\x1b[0m  : {}   \x1b[1mReplayGain\x1b[0m: {}",
+                st.meta.file_size, st.meta.replay_gain
+            ));
+            if !st.palette.is_empty() {
+                lines.push(format!(
+                    "  \x1b[1mPalette\x1b[0m    : {}",
+                    render_palette(&st.palette)
+                ));
+            }
+            lines.push(String::new());
+
+            if !no_viz && !st.waveform.is_empty() {
+                let played_idx = (pct * st.waveform.len() as f64).round() as usize;
+                let [ar, ag, ab] = st.accent;
+                let wave: String = st
+                    .waveform
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let bi = ((v * BARS.len() as f32) as usize).min(BARS.len() - 1);
+                        if i < played_idx {
+                            format!("\x1b[38;2;{ar};{ag};{ab}m{}\x1b[0m", BARS[bi])
+                        } else {
+                            format!("\x1b[2m{}\x1b[0m", BARS[bi])
+                        }
+                    })
+                    .collect();
+                lines.push(format!(
+                    "  {} {wave} {}",
+                    fmt_time(elapsed, true),
+                    fmt_time(dur, true)
+                ));
+            } else {
+                let bar_w = 28usize;
+                let filled = (pct * bar_w as f64).round() as usize;
+                let bar = format!(
+                    "{}●{}",
+                    "━".repeat(filled),
+                    "─".repeat(bar_w.saturating_sub(filled))
+                );
+                lines.push(format!(
+                    "  {} {bar} {}",
+                    fmt_time(elapsed, true),
+                    fmt_time(dur, true)
+                ));
+            }
+
+            let mut stats = vec![
+                format!("In:{:.1}%", pct * 100.0),
+                format!("-{}", fmt_time(rem, true)),
+                format!("Out:{out_samples}"),
+                format!("vol:{vol}%"),
+                format!("seek:{seek_step}s"),
+            ];
+            if let Some(hd) = st.headroom_db {
+                stats.push(format!(
+                    "{} Hd:{hd:.1} Clip:{}",
+                    render_vu_meter(st.vu_l, st.vu_r),
+                    st.clip_count
+                ));
+            }
+            lines.push(format!("  \x1b[2m{}\x1b[0m", stats.join("  ")));
+
+            if *show_lyrics {
+                lines.push(String::new());
+                if !st.lyrics.is_empty() {
+                    let mut cur = "";
+                    for l in &st.lyrics {
+                        if l.t <= elapsed {
+                            cur = &l.text;
+                        } else {
+                            break;
+                        }
+                    }
+                    if cur.is_empty() {
+                        lines.push("  \x1b[36m♪\x1b[0m".to_string());
+                    } else {
+                        lines.push(format!("  \x1b[3m\"{cur}\"\x1b[0m"));
+                    }
+                } else if st.meta_loaded {
+                    lines.push("  \x1b[1;38;2;255;45;85mNot have lyric.\x1b[0m".to_string());
+                } else {
+                    lines.push("  \x1b[2m♪\x1b[0m".to_string());
+                }
+            }
+
+            lines.push(String::new());
+            if editing_seek {
+                lines.push(format!(
+                    "  \x1b[36mSeek step (s):\x1b[0m {seek_input}_  \x1b[2m[Enter] OK  [Esc] Batal\x1b[0m"
+                ));
+            } else {
+                lines.push(
+                    "\x1b[2m  [Space] Pause  [<-/->] Seek  [Ctrl+<-/->] Step  [+/-] Vol  [L] Lyrics  [N] Next  [Q] Quit\x1b[0m"
+                        .to_string(),
+                );
+            }
+
+            let frame = lines.join("\n");
+            if frame != *last_frame {
+                *last_frame = frame;
+                let cols = term_cols();
+                let new_rows = count_visual_rows(&lines, cols);
+                let mut out = String::from("\x1b[?2026h");
+                if *last_visual_rows > 0 {
+                    out.push_str(&format!("\x1b[{}A\r", *last_visual_rows));
+                }
+                for line in &lines {
+                    out.push_str(line);
+                    out.push_str("\x1b[K\n");
+                }
+                if new_rows < *last_visual_rows {
+                    let diff = *last_visual_rows - new_rows;
+                    for _ in 0..diff {
+                        out.push_str("\x1b[2K\n");
+                    }
+                    out.push_str(&format!("\x1b[{diff}A"));
+                }
+                out.push_str("\x1b[?2026l");
+                *last_visual_rows = new_rows;
+                let mut stdout = io::stdout();
+                let _ = stdout.write_all(out.as_bytes());
+                let _ = stdout.flush();
+            }
+        }
+
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    stopped.store(true, Ordering::Relaxed);
+    cur_gen.fetch_add(1, Ordering::Relaxed);
+    procs.lock().unwrap().kill_all();
+    false
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut flags = HashSet::new();
+    let mut files = Vec::new();
+    let mut sort_mode: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--sort" || a == "-s" {
+            if i + 1 < args.len() {
+                sort_mode = Some(args[i + 1].to_lowercase());
+                i += 1;
+            }
+        } else if let Some(v) = a.strip_prefix("--sort=") {
+            sort_mode = Some(v.to_lowercase());
+        } else if let Some(v) = a.strip_prefix("-s=") {
+            sort_mode = Some(v.to_lowercase());
+        } else if a.starts_with("--") {
+            flags.insert(a.clone());
+        } else if Path::new(a).is_file() {
+            files.push(a.clone());
+        }
+        i += 1;
+    }
+
+    if files.is_empty() {
+        println!("\x1b[1mhear\x1b[0m - terminal audio player & metadata viewer");
+        println!("Usage: hear [--shuffle] [--loop] [--no-viz] [-s|--sort <mode>] <file1> [file2 ...]");
+        println!("Sort modes: longest | shortest | az | za");
+        std::process::exit(1);
+    }
+
+    let Some(backend) = detect_backend() else {
+        eprintln!("Error: butuh salah satu backend audio (mpv / pacat / aplay / play / ffplay).");
+        std::process::exit(1);
+    };
+
+    let mut queue = sort_queue(files, sort_mode.as_deref());
+    if flags.contains("--shuffle") {
+        shuffle_vec(&mut queue);
+    }
+
+    let no_viz = flags.contains("--no-viz");
+    let do_loop = flags.contains("--loop");
+    let mut show_lyrics = true;
+    let volume_pct = Arc::new(AtomicU32::new(100));
+    let mut seek_step = 5u64;
+    let mut last_visual_rows = 0usize;
+    let mut last_frame = String::new();
+
+    let _raw = RawGuard::enable();
+    let stop_input = Arc::new(AtomicBool::new(false));
+    let (key_tx, key_rx) = mpsc::channel();
+    spawn_input_reader(key_tx, Arc::clone(&stop_input));
+
+    'outer: loop {
+        let total = queue.len();
+        for (idx, file) in queue.iter().enumerate() {
+            let can_next = idx + 1 < total || do_loop;
+            let should_quit = play_track(
+                backend,
+                file,
+                idx,
+                total,
+                no_viz,
+                can_next,
+                &mut show_lyrics,
+                Arc::clone(&volume_pct),
+                &mut seek_step,
+                &mut last_visual_rows,
+                &mut last_frame,
+                &key_rx,
+            );
+            if should_quit {
+                break 'outer;
+            }
+        }
+        if !do_loop {
+            break;
+        }
+    }
+
+    stop_input.store(true, Ordering::Relaxed);
+}
