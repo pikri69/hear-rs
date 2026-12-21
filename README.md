@@ -1,6 +1,6 @@
 # hear
 
-Fast terminal audio player & metadata viewer written in Rust with zero external crate dependencies.
+Fast terminal audio player & metadata viewer written in Rust.
 
 ## Features
 
