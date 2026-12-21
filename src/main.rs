@@ -11,7 +11,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "0.3.0";
+const VERSION: &str = "0.4.0";
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 #[repr(C)]
@@ -126,9 +126,38 @@ impl Metadata {
 }
 
 #[derive(Clone)]
+struct LyricWord {
+    t: f64,
+    text: String,
+}
+
+#[derive(Clone)]
 struct LyricLine {
     t: f64,
     text: String,
+    words: Vec<LyricWord>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LyricsKind {
+    None,
+    Synced,
+    Plain,
+}
+
+#[derive(Clone)]
+struct LyricsData {
+    kind: LyricsKind,
+    lines: Vec<LyricLine>,
+}
+
+impl LyricsData {
+    fn empty() -> Self {
+        Self {
+            kind: LyricsKind::None,
+            lines: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -187,7 +216,7 @@ struct TrackState {
     meta_loaded: bool,
     palette: Vec<PaletteEntry>,
     accent: [u8; 3],
-    lyrics: Vec<LyricLine>,
+    lyrics: LyricsData,
     waveform: Vec<f32>,
     vu_l: f32,
     vu_r: f32,
@@ -428,6 +457,16 @@ fn get_duration(file: &str) -> f64 {
     }
 }
 
+fn is_lyric_key(k: &str) -> bool {
+    k.starts_with("lyrics")
+        || k == "lyric"
+        || k == "unsyncedlyrics"
+        || k == "unsynced lyrics"
+        || k == "uslt"
+        || k == "sylt"
+        || k == "©lyr"
+}
+
 fn parse_metadata(err: &str, file: &str) -> Metadata {
     let mut meta = Metadata::fallback(file);
     let fallback_title = meta.title.clone();
@@ -499,7 +538,7 @@ fn parse_metadata(err: &str, file: &str) -> Metadata {
         }
 
         if let Some(rest) = trimmed.strip_prefix(':') {
-            if last_key.starts_with("lyrics") || last_key == "uslt" || last_key == "sylt" {
+            if is_lyric_key(&last_key) {
                 meta.lyrics.push('\n');
                 meta.lyrics.push_str(rest.strip_prefix(' ').unwrap_or(rest));
                 continue;
@@ -527,7 +566,7 @@ fn parse_metadata(err: &str, file: &str) -> Metadata {
                     meta.year = Some(v.chars().take(4).collect());
                 }
                 "replaygain_track_gain" => meta.replay_gain = v.to_string(),
-                _ if k.starts_with("lyrics") || k == "uslt" || k == "sylt" => {
+                _ if is_lyric_key(&k) => {
                     if !meta.lyrics.is_empty() {
                         meta.lyrics.push('\n');
                     }
@@ -815,52 +854,397 @@ fn resample_waveform(raw: &[f32], target: usize) -> Vec<f32> {
     out
 }
 
-fn load_lyrics(file: &str, embedded: &str) -> Vec<LyricLine> {
-    let lrc_path = Path::new(file).with_extension("lrc");
-    let raw = if lrc_path.is_file() {
-        fs::read_to_string(lrc_path).unwrap_or_default()
-    } else {
-        embedded.to_string()
-    };
-    if raw.trim().is_empty() {
-        return Vec::new();
+fn parse_timestamp(tag: &str) -> Option<f64> {
+    let tag = tag.trim();
+    let mut parts = tag.split(':');
+    let p0 = parts.next()?;
+    let p1 = parts.next()?;
+    let p2 = parts.next();
+    if parts.next().is_some() {
+        return None;
     }
 
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        let mut times = Vec::new();
-        let mut rest = line;
-        let mut clean_text = String::new();
-        while let Some(open) = rest.find('[') {
-            clean_text.push_str(&rest[..open]);
-            if let Some(close) = rest[open..].find(']') {
-                let tag = &rest[open + 1..open + close];
-                if let Some((mm, ss)) = tag.split_once(':') {
-                    if let (Ok(m), Ok(s)) = (mm.parse::<f64>(), ss.parse::<f64>()) {
-                        times.push(m * 60.0 + s);
-                    } else {
-                        clean_text.push_str(&rest[open..open + close + 1]);
-                    }
-                } else {
-                    clean_text.push_str(&rest[open..open + close + 1]);
+    if p0.is_empty() || !p0.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    match p2 {
+        None => {
+            if p1.is_empty() {
+                return None;
+            }
+            let (sec_int, sec_frac) = match p1.split_once('.') {
+                Some((a, b)) => (a, Some(b)),
+                None => (p1, None),
+            };
+            if sec_int.is_empty() || !sec_int.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            if let Some(f) = sec_frac {
+                if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
                 }
-                rest = &rest[open + close + 1..];
+            }
+            let m: f64 = p0.parse().ok()?;
+            let s: f64 = p1.parse().ok()?;
+            Some(m * 60.0 + s)
+        }
+        Some(c) => {
+            if p1.is_empty() || !p1.bytes().all(|b| b.is_ascii_digit()) || c.is_empty() {
+                return None;
+            }
+            if let Some((sec_int, sec_frac)) = c.split_once('.') {
+                if sec_int.is_empty()
+                    || !sec_int.bytes().all(|b| b.is_ascii_digit())
+                    || sec_frac.is_empty()
+                    || !sec_frac.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let h: f64 = p0.parse().ok()?;
+                let m: f64 = p1.parse().ok()?;
+                let s: f64 = c.parse().ok()?;
+                Some(h * 3600.0 + m * 60.0 + s)
+            } else if c.bytes().all(|b| b.is_ascii_digit()) && (c.len() == 2 || c.len() == 3) {
+                let m: f64 = p0.parse().ok()?;
+                let s: f64 = p1.parse().ok()?;
+                let frac: f64 = c.parse().ok()?;
+                let scale = if c.len() == 2 { 100.0 } else { 1000.0 };
+                Some(m * 60.0 + s + frac / scale)
             } else {
-                clean_text.push_str(&rest[open..]);
-                rest = "";
+                None
+            }
+        }
+    }
+}
+
+fn find_ts_spans(s: &str, open_ch: char, close_ch: char) -> Vec<(usize, usize, f64)> {
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    while pos < s.len() {
+        let Some(rel_open) = s[pos..].find(open_ch) else {
+            break;
+        };
+        let open = pos + rel_open;
+        let after_open = open + open_ch.len_utf8();
+        let Some(rel_close) = s[after_open..].find(close_ch) else {
+            break;
+        };
+        let close = after_open + rel_close;
+        let tag = &s[after_open..close];
+        if let Some(t) = parse_timestamp(tag) {
+            let end = close + close_ch.len_utf8();
+            spans.push((open, end, t));
+            pos = end;
+        } else {
+            pos = after_open;
+        }
+    }
+    spans
+}
+
+fn parse_word_segments(
+    body: &str,
+    open_ch: char,
+    close_ch: char,
+    default_t: f64,
+) -> Option<Vec<LyricWord>> {
+    let spans = find_ts_spans(body, open_ch, close_ch);
+    if spans.is_empty() {
+        return None;
+    }
+
+    let mut words: Vec<LyricWord> = Vec::new();
+    let prefix = &body[..spans[0].0];
+    if !prefix.trim().is_empty() {
+        words.push(LyricWord {
+            t: default_t,
+            text: prefix.to_string(),
+        });
+    }
+
+    for i in 0..spans.len() {
+        let (_, end, t) = spans[i];
+        let next_start = if i + 1 < spans.len() {
+            spans[i + 1].0
+        } else {
+            body.len()
+        };
+        let chunk = &body[end..next_start];
+        if chunk.is_empty() {
+            continue;
+        }
+        if chunk.trim().is_empty() {
+            if let Some(prev) = words.last_mut() {
+                if !prev.text.ends_with(char::is_whitespace) {
+                    prev.text.push_str(chunk);
+                }
+            }
+            continue;
+        }
+        words.push(LyricWord {
+            t,
+            text: chunk.to_string(),
+        });
+    }
+
+    if let Some(first) = words.first_mut() {
+        first.text = first.text.trim_start().to_string();
+    }
+    if let Some(last) = words.last_mut() {
+        last.text = last.text.trim_end().to_string();
+    }
+    words.retain(|w| !w.text.is_empty());
+
+    if words.is_empty() {
+        None
+    } else {
+        Some(words)
+    }
+}
+
+fn is_lrc_meta_line(line: &str) -> bool {
+    let t = line.trim();
+    if !(t.starts_with('[') && t.ends_with(']')) {
+        return false;
+    }
+    let inner = &t[1..t.len() - 1];
+    let Some((tag, _)) = inner.split_once(':') else {
+        return false;
+    };
+    matches!(
+        tag.trim().to_ascii_lowercase().as_str(),
+        "ti" | "ar"
+            | "al"
+            | "au"
+            | "by"
+            | "offset"
+            | "length"
+            | "re"
+            | "ve"
+            | "id"
+            | "la"
+            | "title"
+            | "artist"
+            | "album"
+            | "tool"
+    )
+}
+
+fn parse_lrc_offset(line: &str) -> Option<f64> {
+    let t = line.trim();
+    if !(t.starts_with('[') && t.ends_with(']')) {
+        return None;
+    }
+    let inner = &t[1..t.len() - 1];
+    let (tag, val) = inner.split_once(':')?;
+    if !tag.trim().eq_ignore_ascii_case("offset") {
+        return None;
+    }
+    val.trim().parse::<f64>().ok().map(|ms| ms / 1000.0)
+}
+
+fn parse_lyrics_text(raw: &str) -> LyricsData {
+    if raw.trim().is_empty() {
+        return LyricsData::empty();
+    }
+
+    let mut synced = Vec::new();
+    let mut plain = Vec::new();
+    let mut offset_sec = 0.0f64;
+
+    for line in raw.lines() {
+        if let Some(off) = parse_lrc_offset(line) {
+            offset_sec = off;
+            continue;
+        }
+
+        let b_spans = find_ts_spans(line, '[', ']');
+        if b_spans.is_empty() {
+            let a_spans = find_ts_spans(line, '<', '>');
+            if !a_spans.is_empty() {
+                if let Some(words) = parse_word_segments(line, '<', '>', a_spans[0].2) {
+                    let line_t = words[0].t;
+                    let text: String = words.iter().map(|w| w.text.as_str()).collect();
+                    synced.push(LyricLine {
+                        t: line_t,
+                        text,
+                        words,
+                    });
+                }
+                continue;
+            }
+            if !is_lrc_meta_line(line) {
+                let text = line.trim();
+                if !text.is_empty() {
+                    plain.push(LyricLine {
+                        t: 0.0,
+                        text: text.to_string(),
+                        words: Vec::new(),
+                    });
+                }
+            }
+            continue;
+        }
+
+        let mut leading_ts = Vec::new();
+        let mut cursor = 0usize;
+        let mut body_start = 0usize;
+        for &(start, end, t) in &b_spans {
+            if line[cursor..start].trim().is_empty() {
+                leading_ts.push(t);
+                cursor = end;
+                body_start = end;
+            } else {
                 break;
             }
         }
-        clean_text.push_str(rest);
-        let text = clean_text.trim().to_string();
-        for t in times {
-            out.push(LyricLine {
-                t,
-                text: text.clone(),
-            });
+
+        if leading_ts.is_empty() {
+            let text = line.trim();
+            if !text.is_empty() {
+                plain.push(LyricLine {
+                    t: 0.0,
+                    text: text.to_string(),
+                    words: Vec::new(),
+                });
+            }
+            continue;
+        }
+
+        let body = &line[body_start..];
+        let inner_b = find_ts_spans(body, '[', ']');
+        let inner_a = find_ts_spans(body, '<', '>');
+        let first_lead_t = leading_ts[0];
+
+        let parsed_words = if !inner_a.is_empty() {
+            parse_word_segments(body, '<', '>', first_lead_t)
+        } else if !inner_b.is_empty()
+            && inner_b
+                .iter()
+                .any(|&(_, end, _)| !body[end..].trim().is_empty())
+        {
+            parse_word_segments(body, '[', ']', first_lead_t)
+        } else {
+            None
+        };
+
+        if let Some(base_words) = parsed_words {
+            let text: String = base_words.iter().map(|w| w.text.as_str()).collect();
+            for &lead_t in &leading_ts {
+                let delta = lead_t - first_lead_t;
+                let words = base_words
+                    .iter()
+                    .map(|w| LyricWord {
+                        t: (w.t + delta).max(0.0),
+                        text: w.text.clone(),
+                    })
+                    .collect();
+                synced.push(LyricLine {
+                    t: lead_t,
+                    text: text.clone(),
+                    words,
+                });
+            }
+        } else {
+            let clean_body = if !inner_b.is_empty() {
+                let mut tmp = String::with_capacity(body.len());
+                let mut pos = 0usize;
+                for &(start, end, _) in &inner_b {
+                    tmp.push_str(&body[pos..start]);
+                    pos = end;
+                }
+                tmp.push_str(&body[pos..]);
+                tmp
+            } else {
+                body.to_string()
+            };
+            let text = clean_body.trim().to_string();
+            for &lead_t in &leading_ts {
+                synced.push(LyricLine {
+                    t: lead_t,
+                    text: text.clone(),
+                    words: Vec::new(),
+                });
+            }
         }
     }
-    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+
+    if !synced.is_empty() {
+        if offset_sec != 0.0 {
+            for l in &mut synced {
+                l.t = (l.t - offset_sec).max(0.0);
+                for w in &mut l.words {
+                    w.t = (w.t - offset_sec).max(0.0);
+                }
+            }
+        }
+        synced.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+        LyricsData {
+            kind: LyricsKind::Synced,
+            lines: synced,
+        }
+    } else if !plain.is_empty() {
+        LyricsData {
+            kind: LyricsKind::Plain,
+            lines: plain,
+        }
+    } else {
+        LyricsData::empty()
+    }
+}
+
+fn load_lyrics(file: &str, embedded: &str) -> LyricsData {
+    let lrc_path = Path::new(file).with_extension("lrc");
+    if lrc_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(lrc_path) {
+            let parsed = parse_lyrics_text(&raw);
+            if parsed.kind != LyricsKind::None {
+                return parsed;
+            }
+        }
+    }
+    parse_lyrics_text(embedded)
+}
+
+fn render_word_line(words: &[LyricWord], elapsed: f64, accent: [u8; 3]) -> String {
+    let [nr, ng, nb] = accent;
+    let sr = ((nr as f32) * 0.72).round() as u8;
+    let sg = ((ng as f32) * 0.72).round() as u8;
+    let sb = ((nb as f32) * 0.72).round() as u8;
+    let active_w = words.iter().rposition(|w| w.t <= elapsed);
+    let mut out = String::new();
+
+    for (i, w) in words.iter().enumerate() {
+        let lead_len = w.text.len() - w.text.trim_start().len();
+        let trail_start = w.text.trim_end().len();
+        if trail_start <= lead_len {
+            out.push_str(&w.text);
+            continue;
+        }
+        let (lead, rest) = w.text.split_at(lead_len);
+        let (core, trail) = rest.split_at(trail_start - lead_len);
+
+        match active_w {
+            Some(aw) if i < aw => {
+                out.push_str(&format!("\x1b[0;38;2;{sr};{sg};{sb}m{}\x1b[0m", w.text));
+            }
+            Some(aw) if i == aw => {
+                if !lead.is_empty() {
+                    out.push_str(lead);
+                }
+                if !core.is_empty() {
+                    out.push_str(&format!("\x1b[1;4;38;2;{nr};{ng};{nb}m{core}\x1b[0m"));
+                }
+                if !trail.is_empty() {
+                    out.push_str(trail);
+                }
+            }
+            _ => {
+                out.push_str(&format!("\x1b[0;38;2;145;145;158m{}\x1b[0m", w.text));
+            }
+        }
+    }
     out
 }
 
@@ -897,6 +1281,8 @@ enum KeyEvent {
     Enter,
     Esc,
     Backspace,
+    Up,
+    Down,
     Left,
     Right,
     CtrlLeft,
@@ -945,6 +1331,12 @@ fn spawn_input_reader(tx: mpsc::Sender<KeyEvent>, stop: Arc<AtomicBool>) {
                             i += 3;
                         } else if rem.starts_with(b"\x1bOD") {
                             let _ = tx.send(KeyEvent::CtrlLeft);
+                            i += 3;
+                        } else if rem.starts_with(b"\x1b[A") || rem.starts_with(b"\x1bOA") {
+                            let _ = tx.send(KeyEvent::Up);
+                            i += 3;
+                        } else if rem.starts_with(b"\x1b[B") || rem.starts_with(b"\x1bOB") {
+                            let _ = tx.send(KeyEvent::Down);
                             i += 3;
                         } else if rem.starts_with(b"\x1b[C") {
                             let _ = tx.send(KeyEvent::Right);
@@ -1080,6 +1472,7 @@ fn start_playback(
         p.kill_all();
         p.ipc_path.clone()
     };
+    let offset_str = format!("{offset:.3}");
 
     match backend {
         Backend::Mpv => {
@@ -1089,7 +1482,7 @@ fn start_playback(
                     "--no-video",
                     "--really-quiet",
                     &format!("--input-ipc-server={}", ipc_path.display()),
-                    &format!("--start={offset}"),
+                    &format!("--start={offset_str}"),
                     &format!("--volume={vol}"),
                     file,
                 ])
@@ -1131,7 +1524,7 @@ fn start_playback(
                     "-volume",
                     &vol.to_string(),
                     "-ss",
-                    &offset.to_string(),
+                    &offset_str,
                     file,
                 ])
                 .stdin(Stdio::null())
@@ -1168,7 +1561,7 @@ fn start_playback(
                     "error",
                     "-re",
                     "-ss",
-                    &offset.to_string(),
+                    &offset_str,
                     "-i",
                     file,
                     "-vn",
@@ -1399,7 +1792,7 @@ fn play_track(
             let emb = m.lyrics.clone();
             s.meta = m;
             s.meta_loaded = true;
-            if s.lyrics.is_empty() && !emb.is_empty() {
+            if s.lyrics.kind == LyricsKind::None && !emb.is_empty() {
                 s.lyrics = load_lyrics(&f, &emb);
             }
         });
@@ -1436,6 +1829,7 @@ fn play_track(
     let mut started_at = Instant::now();
     let mut editing_seek = false;
     let mut seek_input = String::new();
+    let mut plain_scroll = 0usize;
     let mut quit = false;
 
     start_playback(
@@ -1538,6 +1932,94 @@ fn play_track(
                 KeyEvent::CtrlLeft | KeyEvent::CtrlRight => {
                     editing_seek = true;
                     seek_input.clear();
+                    last_render = Instant::now() - Duration::from_millis(100);
+                }
+                KeyEvent::Up | KeyEvent::Down => {
+                    let is_down = matches!(ev, KeyEvent::Down);
+                    let cur = if paused.load(Ordering::Relaxed) {
+                        offset
+                    } else {
+                        offset + started_at.elapsed().as_secs_f64()
+                    };
+                    let (seek_target, dur) = {
+                        let s = state.lock().unwrap();
+                        let d = s.meta.duration;
+                        let target = match s.lyrics.kind {
+                            LyricsKind::Synced => {
+                                let jump_ts: Vec<f64> = s
+                                    .lyrics
+                                    .lines
+                                    .iter()
+                                    .filter(|l| !l.text.is_empty())
+                                    .map(|l| l.t)
+                                    .collect();
+                                if jump_ts.is_empty() {
+                                    None
+                                } else {
+                                    let active_i = jump_ts.iter().rposition(|&t| t <= cur);
+                                    if is_down {
+                                        match active_i {
+                                            None => Some(jump_ts[0]),
+                                            Some(i) if i + 1 < jump_ts.len() => {
+                                                Some(jump_ts[i + 1])
+                                            }
+                                            Some(_) => None,
+                                        }
+                                    } else {
+                                        match active_i {
+                                            None => None,
+                                            Some(0) => Some(0.0),
+                                            Some(i) => Some(jump_ts[i - 1]),
+                                        }
+                                    }
+                                }
+                            }
+                            LyricsKind::Plain => {
+                                let n = s.lyrics.lines.len();
+                                if n > 0 {
+                                    if is_down {
+                                        plain_scroll = (plain_scroll + 1).min(n - 1);
+                                    } else {
+                                        plain_scroll = plain_scroll.saturating_sub(1);
+                                    }
+                                }
+                                None
+                            }
+                            LyricsKind::None => None,
+                        };
+                        (target, d)
+                    };
+
+                    if let Some(target_raw) = seek_target {
+                        let target = if dur > 0.0 {
+                            target_raw.clamp(0.0, dur)
+                        } else {
+                            target_raw.max(0.0)
+                        };
+                        offset = target;
+                        started_at = Instant::now();
+                        if backend == Backend::Mpv {
+                            send_mpv_cmd(
+                                &ipc_path,
+                                &format!(r#"{{"command":["seek",{target:.3},"absolute"]}}"#),
+                            );
+                        } else if !paused.load(Ordering::Relaxed) {
+                            let g = cur_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                            start_playback(
+                                backend,
+                                file,
+                                offset,
+                                Arc::clone(&volume_pct),
+                                Arc::clone(&procs),
+                                Arc::clone(&state),
+                                Arc::clone(&stopped),
+                                Arc::clone(&paused),
+                                g,
+                                Arc::clone(&cur_gen),
+                                done_tx.clone(),
+                            );
+                        }
+                    }
                     last_render = Instant::now() - Duration::from_millis(100);
                 }
                 KeyEvent::Left | KeyEvent::Right => {
@@ -1697,7 +2179,12 @@ fn play_track(
             let mut lines = Vec::new();
 
             if *lyrics_only {
-                lines.push(format!("\x1b[1mTitle:\x1b[0m {}", st.meta.title));
+                let tag = if st.lyrics.kind == LyricsKind::Plain {
+                    " \x1b[2m[text]\x1b[0m"
+                } else {
+                    ""
+                };
+                lines.push(format!("\x1b[1mTitle:\x1b[0m {}{tag}", st.meta.title));
                 if let Some(a) = &st.meta.artist {
                     lines.push(format!("\x1b[1mArtist:\x1b[0m {a}"));
                 }
@@ -1708,48 +2195,97 @@ fn play_track(
                     lines.push(String::new());
                 }
                 let avail = rows.saturating_sub(lines.len() + footer_rows).max(1);
+                let [nr, ng, nb] = st.accent;
 
-                let non_empty: Vec<&LyricLine> =
-                    st.lyrics.iter().filter(|l| !l.text.is_empty()).collect();
-
-                if !non_empty.is_empty() {
-                    let active_idx = non_empty.iter().rposition(|l| l.t <= elapsed);
-                    let [nr, ng, nb] = st.accent;
-                    match active_idx {
-                        Some(cur_i) => {
-                            let before = (avail / 3).min(cur_i);
-                            let mut start = cur_i.saturating_sub(before);
-                            if start + avail > non_empty.len() {
-                                start = non_empty.len().saturating_sub(avail);
-                            }
-                            let end = (start + avail).min(non_empty.len());
-                            for (i, l) in non_empty[start..end].iter().enumerate() {
-                                let real_i = start + i;
-                                if real_i == cur_i {
-                                    lines.push(format!(
-                                        "\x1b[1;38;2;{nr};{ng};{nb}m-> {}\x1b[0m",
-                                        l.text
-                                    ));
-                                } else if real_i < cur_i {
-                                    lines.push(format!("\x1b[2m   {}\x1b[0m", l.text));
-                                } else {
-                                    lines.push(format!("\x1b[38;2;155;155;165m   {}\x1b[0m", l.text));
+                match st.lyrics.kind {
+                    LyricsKind::Synced => {
+                        let non_empty: Vec<&LyricLine> = st
+                            .lyrics
+                            .lines
+                            .iter()
+                            .filter(|l| !l.text.is_empty())
+                            .collect();
+                        if !non_empty.is_empty() {
+                            let active_idx = non_empty.iter().rposition(|l| l.t <= elapsed);
+                            match active_idx {
+                                Some(cur_i) => {
+                                    let before = (avail / 3).min(cur_i);
+                                    let mut start = cur_i.saturating_sub(before);
+                                    if start + avail > non_empty.len() {
+                                        start = non_empty.len().saturating_sub(avail);
+                                    }
+                                    let end = (start + avail).min(non_empty.len());
+                                    for (i, l) in non_empty[start..end].iter().enumerate() {
+                                        let real_i = start + i;
+                                        if real_i == cur_i {
+                                            if !l.words.is_empty() {
+                                                let wline =
+                                                    render_word_line(&l.words, elapsed, st.accent);
+                                                lines.push(format!(
+                                                    "\x1b[1;38;2;{nr};{ng};{nb}m-> \x1b[0m{wline}"
+                                                ));
+                                            } else {
+                                                lines.push(format!(
+                                                    "\x1b[1;38;2;{nr};{ng};{nb}m-> {}\x1b[0m",
+                                                    l.text
+                                                ));
+                                            }
+                                        } else if real_i < cur_i {
+                                            lines.push(format!("\x1b[2m   {}\x1b[0m", l.text));
+                                        } else {
+                                            lines.push(format!(
+                                                "\x1b[38;2;155;155;165m   {}\x1b[0m",
+                                                l.text
+                                            ));
+                                        }
+                                    }
+                                }
+                                None => {
+                                    lines.push(format!("\x1b[1;38;2;{nr};{ng};{nb}m-> ♪\x1b[0m"));
+                                    let rest = avail.saturating_sub(1);
+                                    for l in non_empty.iter().take(rest) {
+                                        lines.push(format!(
+                                            "\x1b[38;2;155;155;165m   {}\x1b[0m",
+                                            l.text
+                                        ));
+                                    }
                                 }
                             }
-                        }
-                        None => {
+                        } else {
                             lines.push(format!("\x1b[1;38;2;{nr};{ng};{nb}m-> ♪\x1b[0m"));
-                            let rest = avail.saturating_sub(1);
-                            for l in non_empty.iter().take(rest) {
+                        }
+                    }
+                    LyricsKind::Plain => {
+                        let total_l = st.lyrics.lines.len();
+                        plain_scroll = plain_scroll.min(total_l.saturating_sub(1));
+                        let cur_i = plain_scroll;
+                        let before = (avail / 3).min(cur_i);
+                        let mut start = cur_i.saturating_sub(before);
+                        if start + avail > total_l {
+                            start = total_l.saturating_sub(avail);
+                        }
+                        let end = (start + avail).min(total_l);
+                        for (i, l) in st.lyrics.lines[start..end].iter().enumerate() {
+                            let real_i = start + i;
+                            if real_i == cur_i {
+                                lines.push(format!(
+                                    "\x1b[1;38;2;{nr};{ng};{nb}m-> {}\x1b[0m",
+                                    l.text
+                                ));
+                            } else if real_i < cur_i {
+                                lines.push(format!("\x1b[2m   {}\x1b[0m", l.text));
+                            } else {
                                 lines.push(format!("\x1b[38;2;155;155;165m   {}\x1b[0m", l.text));
                             }
                         }
                     }
-                } else if st.meta_loaded {
-                    lines.push("\x1b[1;38;2;255;45;85mNot have lyric.\x1b[0m".to_string());
-                } else {
-                    let [nr, ng, nb] = st.accent;
-                    lines.push(format!("\x1b[1;38;2;{nr};{ng};{nb}m-> ♪\x1b[0m"));
+                    LyricsKind::None => {
+                        if st.meta_loaded {
+                            lines.push("\x1b[1;38;2;255;45;85mNot have lyric.\x1b[0m".to_string());
+                        } else {
+                            lines.push(format!("\x1b[1;38;2;{nr};{ng};{nb}m-> ♪\x1b[0m"));
+                        }
+                    }
                 }
 
                 if editing_seek {
@@ -1878,24 +2414,45 @@ fn play_track(
 
                 if *show_lyrics {
                     lines.push(String::new());
-                    if !st.lyrics.is_empty() {
-                        let mut cur = "";
-                        for l in &st.lyrics {
-                            if l.t <= elapsed {
-                                cur = &l.text;
-                            } else {
-                                break;
+                    match st.lyrics.kind {
+                        LyricsKind::Synced => {
+                            let cur = st.lyrics.lines.iter().rfind(|l| l.t <= elapsed);
+                            match cur {
+                                Some(l) if !l.text.is_empty() => {
+                                    if !l.words.is_empty() {
+                                        let wline =
+                                            render_word_line(&l.words, elapsed, st.accent);
+                                        lines.push(format!(
+                                            "  \x1b[3m\"\x1b[0m{wline}\x1b[3m\"\x1b[0m"
+                                        ));
+                                    } else {
+                                        lines.push(format!("  \x1b[3m\"{}\"\x1b[0m", l.text));
+                                    }
+                                }
+                                _ => {
+                                    lines.push("  \x1b[36m♪\x1b[0m".to_string());
+                                }
                             }
                         }
-                        if cur.is_empty() {
-                            lines.push("  \x1b[36m♪\x1b[0m".to_string());
-                        } else {
-                            lines.push(format!("  \x1b[3m\"{cur}\"\x1b[0m"));
+                        LyricsKind::Plain => {
+                            let total_l = st.lyrics.lines.len();
+                            plain_scroll = plain_scroll.min(total_l.saturating_sub(1));
+                            lines.push(format!(
+                                "  \x1b[3m\"{}\"\x1b[0m \x1b[2m[text {}/{}]\x1b[0m",
+                                st.lyrics.lines[plain_scroll].text,
+                                plain_scroll + 1,
+                                total_l
+                            ));
                         }
-                    } else if st.meta_loaded {
-                        lines.push("  \x1b[1;38;2;255;45;85mNot have lyric.\x1b[0m".to_string());
-                    } else {
-                        lines.push("  \x1b[2m♪\x1b[0m".to_string());
+                        LyricsKind::None => {
+                            if st.meta_loaded {
+                                lines.push(
+                                    "  \x1b[1;38;2;255;45;85mNot have lyric.\x1b[0m".to_string(),
+                                );
+                            } else {
+                                lines.push("  \x1b[2m♪\x1b[0m".to_string());
+                            }
+                        }
                     }
                 }
 
@@ -1906,7 +2463,7 @@ fn play_track(
                     ));
                 } else {
                     lines.push(
-                        "\x1b[2m  [Space] Pause  [<-/->] Seek  [Ctrl+<-/->] Step  [+/-] Vol  [L/Ctrl+L] Lyrics  [P/N] Prev/Next  [Q] Quit\x1b[0m"
+                        "\x1b[2m  [Space] Pause  [<-/->] Seek  [↑/↓] Lyric  [Ctrl+<-/->] Step  [+/-] Vol  [L/Ctrl+L] Lyrics  [P/N] Prev/Next  [Q] Quit\x1b[0m"
                             .to_string(),
                     );
                 }
