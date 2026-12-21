@@ -1,0 +1,33 @@
+name: Test cargo install
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versi hear yang mau dites (kosongkan untuk versi terbaru)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test-install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install hear from crates.io
+        env:
+          CRATE_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$CRATE_VERSION" ]; then
+            cargo install hear --version "$CRATE_VERSION"
+          else
+            cargo install hear
+          fi
+      - name: Verify installed binary
+        run: |
+          which hear
+          hear --version
+          hear || true
