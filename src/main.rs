@@ -99,7 +99,7 @@ struct RawGuard;
 impl RawGuard {
     fn enable() -> Self {
         let _ = Command::new("stty")
-            .args(["-icanon", "-echo", "min", "0", "time", "0"])
+            .args(["-icanon", "-echo", "-isig", "min", "0", "time", "0"])
             .status();
         let _ = io::stdout().write_all(b"\x1b[?25l");
         let _ = io::stdout().flush();
@@ -184,12 +184,20 @@ fn detect_backend() -> Option<Backend> {
 }
 
 fn term_cols() -> usize {
-    if let Ok(out) = Command::new("stty").arg("size").output() {
-        let s = String::from_utf8_lossy(&out.stdout);
-        let parts: Vec<&str> = s.split_whitespace().collect();
-        if parts.len() == 2 {
-            if let Ok(cols) = parts[1].parse::<usize>() {
-                return cols.max(20);
+    if let Ok(tty) = fs::File::open("/dev/tty") {
+        if let Ok(out) = Command::new("stty")
+            .arg("size")
+            .stdin(Stdio::from(tty))
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let parts: Vec<&str> = s.split_whitespace().collect();
+            if parts.len() == 2 {
+                if let Ok(cols) = parts[1].parse::<usize>() {
+                    if cols >= 20 {
+                        return cols;
+                    }
+                }
             }
         }
     }
@@ -741,21 +749,25 @@ fn sort_queue(mut list: Vec<String>, mode: Option<&str>) -> Vec<String> {
         }
         "longest" | "dur-desc" | "terlama" => {
             println!("\x1b[2mSorting {} tracks by duration (longest)...\x1b[0m", list.len());
-            let mut cached: Vec<(String, f64)> =
-                list.into_iter().map(|f| {
+            let mut cached: Vec<(String, f64)> = list
+                .into_iter()
+                .map(|f| {
                     let d = get_duration(&f);
                     (f, d)
-                }).collect();
+                })
+                .collect();
             cached.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             return cached.into_iter().map(|(f, _)| f).collect();
         }
         "shortest" | "dur-asc" | "terpendek" => {
             println!("\x1b[2mSorting {} tracks by duration (shortest)...\x1b[0m", list.len());
-            let mut cached: Vec<(String, f64)> =
-                list.into_iter().map(|f| {
+            let mut cached: Vec<(String, f64)> = list
+                .into_iter()
+                .map(|f| {
                     let d = get_duration(&f);
                     (f, d)
-                }).collect();
+                })
+                .collect();
             cached.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
             return cached.into_iter().map(|(f, _)| f).collect();
         }
@@ -770,12 +782,15 @@ fn shuffle_vec(list: &mut [String]) {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0x9e3779b97f4a7c15);
     for i in (1..list.len()).rev() {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let j = (seed as usize) % (i + 1);
         list.swap(i, j);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_playback(
     backend: Backend,
     file: &str,
@@ -909,7 +924,7 @@ fn start_playback(
                 Err(_) => return,
             };
 
-            let mut sink = match backend {
+            let sink = match backend {
                 Backend::Pacat => Command::new("pacat")
                     .args([
                         "--format=s16le",
@@ -1102,7 +1117,6 @@ fn play_track(
     let cur_gen = Arc::new(AtomicU64::new(1));
     let (done_tx, done_rx) = mpsc::channel::<u64>();
 
-    // Background metadata, palette, waveform extraction
     {
         let st = Arc::clone(&state);
         let f = file.to_string();
@@ -1154,6 +1168,8 @@ fn play_track(
     let mut editing_seek = false;
     let mut seek_input = String::new();
     let mut quit = false;
+    let mut cached_cols = term_cols();
+    let mut last_cols_check = Instant::now();
 
     start_playback(
         backend,
@@ -1373,6 +1389,11 @@ fn play_track(
 
         if last_render.elapsed() >= Duration::from_millis(50) {
             last_render = Instant::now();
+            if last_cols_check.elapsed() >= Duration::from_millis(500) {
+                cached_cols = term_cols();
+                last_cols_check = Instant::now();
+            }
+
             let is_paused = paused.load(Ordering::Relaxed);
             let elapsed = if is_paused {
                 offset
@@ -1546,8 +1567,7 @@ fn play_track(
             let frame = lines.join("\n");
             if frame != *last_frame {
                 *last_frame = frame;
-                let cols = term_cols();
-                let new_rows = count_visual_rows(&lines, cols);
+                let new_rows = count_visual_rows(&lines, cached_cols);
                 let mut out = String::from("\x1b[?2026h");
                 if *last_visual_rows > 0 {
                     out.push_str(&format!("\x1b[{}A\r", *last_visual_rows));
@@ -1556,13 +1576,7 @@ fn play_track(
                     out.push_str(line);
                     out.push_str("\x1b[K\n");
                 }
-                if new_rows < *last_visual_rows {
-                    let diff = *last_visual_rows - new_rows;
-                    for _ in 0..diff {
-                        out.push_str("\x1b[2K\n");
-                    }
-                    out.push_str(&format!("\x1b[{diff}A"));
-                }
+                out.push_str("\x1b[J");
                 out.push_str("\x1b[?2026l");
                 *last_visual_rows = new_rows;
                 let mut stdout = io::stdout();
