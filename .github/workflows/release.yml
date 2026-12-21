@@ -1,6 +1,3 @@
-cd ~/projects/hear-rs
-mkdir -p .github/workflows
-cat <<'EOF' > .github/workflows/release.yml
 name: Release Android binary
 
 on:
@@ -85,4 +82,3 @@ jobs:
               --title "hear $TAG" \
               --generate-notes
           fi
-EOF
