@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -10,7 +11,43 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const VERSION: &str = "0.2.0";
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinSize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Termios {
+    c_iflag: u32,
+    c_oflag: u32,
+    c_cflag: u32,
+    c_lflag: u32,
+    c_line: u8,
+    c_cc: [u8; 64],
+}
+
+const TCSANOW: i32 = 0;
+const ISIG: u32 = 0x0001;
+const ICANON: u32 = 0x0002;
+const ECHO: u32 = 0x0008;
+const IEXTEN: u32 = 0x8000;
+const VTIME: usize = 5;
+const VMIN: usize = 6;
+const TIOCGWINSZ: i32 = 0x5413;
+
+extern "C" {
+    fn tcgetattr(fd: i32, termios: *mut Termios) -> i32;
+    fn tcsetattr(fd: i32, optional_actions: i32, termios: *const Termios) -> i32;
+    fn ioctl(fd: i32, request: i32, ...) -> i32;
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Backend {
@@ -94,16 +131,35 @@ struct PaletteEntry {
     count: usize,
 }
 
-struct RawGuard;
+struct RawGuard {
+    orig: Option<Termios>,
+}
 
 impl RawGuard {
     fn enable() -> Self {
-        let _ = Command::new("stty")
-            .args(["-icanon", "-echo", "-isig", "min", "0", "time", "0"])
-            .status();
+        let mut orig = Termios {
+            c_iflag: 0,
+            c_oflag: 0,
+            c_cflag: 0,
+            c_lflag: 0,
+            c_line: 0,
+            c_cc: [0u8; 64],
+        };
+        let saved = unsafe {
+            if tcgetattr(0, &mut orig) == 0 {
+                let mut raw = orig;
+                raw.c_lflag &= !(ICANON | ECHO | ISIG | IEXTEN);
+                raw.c_cc[VMIN] = 0;
+                raw.c_cc[VTIME] = 0;
+                let _ = tcsetattr(0, TCSANOW, &raw);
+                Some(orig)
+            } else {
+                None
+            }
+        };
         let _ = io::stdout().write_all(b"\x1b[?25l");
         let _ = io::stdout().flush();
-        Self
+        Self { orig: saved }
     }
 }
 
@@ -111,7 +167,11 @@ impl Drop for RawGuard {
     fn drop(&mut self) {
         let _ = io::stdout().write_all(b"\x1b[?2026l\x1b[?25h\n");
         let _ = io::stdout().flush();
-        let _ = Command::new("stty").arg("sane").status();
+        if let Some(orig) = self.orig {
+            unsafe {
+                let _ = tcsetattr(0, TCSANOW, &orig);
+            }
+        }
     }
 }
 
@@ -183,29 +243,58 @@ fn detect_backend() -> Option<Backend> {
     }
 }
 
-fn term_cols() -> usize {
+fn term_size() -> (usize, usize) {
+    let mut ws = WinSize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let ok = unsafe { ioctl(1, TIOCGWINSZ, &mut ws as *mut WinSize) == 0 && ws.ws_col > 0 };
+    if ok {
+        return ((ws.ws_col as usize).max(20), (ws.ws_row as usize).max(5));
+    }
     if let Ok(tty) = fs::File::open("/dev/tty") {
-        if let Ok(out) = Command::new("stty")
-            .arg("size")
-            .stdin(Stdio::from(tty))
-            .output()
-        {
-            let s = String::from_utf8_lossy(&out.stdout);
-            let parts: Vec<&str> = s.split_whitespace().collect();
-            if parts.len() == 2 {
-                if let Ok(cols) = parts[1].parse::<usize>() {
-                    if cols >= 20 {
-                        return cols;
-                    }
-                }
-            }
+        let ok_tty = unsafe {
+            ioctl(tty.as_raw_fd(), TIOCGWINSZ, &mut ws as *mut WinSize) == 0 && ws.ws_col > 0
+        };
+        if ok_tty {
+            return ((ws.ws_col as usize).max(20), (ws.ws_row as usize).max(5));
         }
     }
-    env::var("COLUMNS")
+    let cols = env::var("COLUMNS")
         .ok()
         .and_then(|c| c.parse::<usize>().ok())
         .unwrap_or(80)
-        .max(20)
+        .max(20);
+    let rows = env::var("LINES")
+        .ok()
+        .and_then(|r| r.parse::<usize>().ok())
+        .unwrap_or(24)
+        .max(5);
+    (cols, rows)
+}
+
+fn char_display_width(ch: char) -> usize {
+    let c = ch as u32;
+    if c == 0 || c == '\r' as u32 {
+        0
+    } else if (0x1100..=0x115F).contains(&c)
+        || (0x2E80..=0xA4CF).contains(&c)
+        || (0xAC00..=0xD7A3).contains(&c)
+        || (0xF900..=0xFAFF).contains(&c)
+        || (0xFE10..=0xFE19).contains(&c)
+        || (0xFE30..=0xFE6F).contains(&c)
+        || (0xFF00..=0xFF60).contains(&c)
+        || (0xFFE0..=0xFFE6).contains(&c)
+        || (0x1F300..=0x1FAFF).contains(&c)
+        || (0x20000..=0x2FFFD).contains(&c)
+        || (0x30000..=0x3FFFD).contains(&c)
+    {
+        2
+    } else {
+        1
+    }
 }
 
 fn strip_ansi_len(s: &str) -> usize {
@@ -213,13 +302,13 @@ fn strip_ansi_len(s: &str) -> usize {
     let mut in_esc = false;
     for ch in s.chars() {
         if in_esc {
-            if ch == 'm' {
+            if ch.is_ascii_alphabetic() {
                 in_esc = false;
             }
         } else if ch == '\x1b' {
             in_esc = true;
         } else {
-            len += 1;
+            len += char_display_width(ch);
         }
     }
     len
@@ -300,6 +389,7 @@ fn get_duration(file: &str) -> f64 {
 
 fn parse_metadata(err: &str, file: &str) -> Metadata {
     let mut meta = Metadata::fallback(file);
+    let fallback_title = meta.title.clone();
     meta.duration = parse_duration(err);
 
     for line in err.lines() {
@@ -383,7 +473,7 @@ fn parse_metadata(err: &str, file: &str) -> Metadata {
             }
             last_key = k.clone();
             match k.as_str() {
-                "title" if meta.title == Metadata::fallback(file).title => {
+                "title" if meta.title == fallback_title => {
                     if !v.is_empty() {
                         meta.title = v.to_string();
                     }
@@ -670,7 +760,7 @@ enum KeyEvent {
 fn spawn_input_reader(tx: mpsc::Sender<KeyEvent>, stop: Arc<AtomicBool>) {
     thread::spawn(move || {
         let mut stdin = io::stdin();
-        let mut buf = [0u8; 16];
+        let mut buf = [0u8; 32];
         while !stop.load(Ordering::Relaxed) {
             match stdin.read(&mut buf) {
                 Ok(0) => {
@@ -678,29 +768,53 @@ fn spawn_input_reader(tx: mpsc::Sender<KeyEvent>, stop: Arc<AtomicBool>) {
                 }
                 Ok(n) => {
                     let slice = &buf[..n];
-                    if slice == [3] {
-                        let _ = tx.send(KeyEvent::CtrlC);
-                    } else if slice == [b' '] {
-                        let _ = tx.send(KeyEvent::Space);
-                    } else if slice == [b'\r'] || slice == [b'\n'] {
-                        let _ = tx.send(KeyEvent::Enter);
-                    } else if slice == [127] || slice == [8] {
-                        let _ = tx.send(KeyEvent::Backspace);
-                    } else if slice == [27] {
-                        let _ = tx.send(KeyEvent::Esc);
-                    } else if slice.starts_with(b"\x1b[1;5C") || slice.starts_with(b"\x1bOC") {
-                        let _ = tx.send(KeyEvent::CtrlRight);
-                    } else if slice.starts_with(b"\x1b[1;5D") || slice.starts_with(b"\x1bOD") {
-                        let _ = tx.send(KeyEvent::CtrlLeft);
-                    } else if slice.starts_with(b"\x1b[C") {
-                        let _ = tx.send(KeyEvent::Right);
-                    } else if slice.starts_with(b"\x1b[D") {
-                        let _ = tx.send(KeyEvent::Left);
-                    } else {
-                        for &b in slice {
-                            if b.is_ascii_graphic() {
-                                let _ = tx.send(KeyEvent::Char(b as char));
+                    let mut i = 0;
+                    while i < slice.len() {
+                        let rem = &slice[i..];
+                        if rem[0] == 3 {
+                            let _ = tx.send(KeyEvent::CtrlC);
+                            i += 1;
+                        } else if rem[0] == b' ' {
+                            let _ = tx.send(KeyEvent::Space);
+                            i += 1;
+                        } else if rem[0] == b'\r' || rem[0] == b'\n' {
+                            let _ = tx.send(KeyEvent::Enter);
+                            i += 1;
+                        } else if rem[0] == 127 || rem[0] == 8 {
+                            let _ = tx.send(KeyEvent::Backspace);
+                            i += 1;
+                        } else if rem.starts_with(b"\x1b[1;5C") {
+                            let _ = tx.send(KeyEvent::CtrlRight);
+                            i += 6;
+                        } else if rem.starts_with(b"\x1b[1;5D") {
+                            let _ = tx.send(KeyEvent::CtrlLeft);
+                            i += 6;
+                        } else if rem.starts_with(b"\x1bOC") {
+                            let _ = tx.send(KeyEvent::CtrlRight);
+                            i += 3;
+                        } else if rem.starts_with(b"\x1bOD") {
+                            let _ = tx.send(KeyEvent::CtrlLeft);
+                            i += 3;
+                        } else if rem.starts_with(b"\x1b[C") {
+                            let _ = tx.send(KeyEvent::Right);
+                            i += 3;
+                        } else if rem.starts_with(b"\x1b[D") {
+                            let _ = tx.send(KeyEvent::Left);
+                            i += 3;
+                        } else if rem.starts_with(b"\x1b[") && rem.len() >= 3 {
+                            let mut j = 2;
+                            while j < rem.len() && !rem[j].is_ascii_alphabetic() {
+                                j += 1;
                             }
+                            i += (j + 1).min(rem.len());
+                        } else if rem[0] == 27 {
+                            let _ = tx.send(KeyEvent::Esc);
+                            i += 1;
+                        } else if rem[0].is_ascii_graphic() {
+                            let _ = tx.send(KeyEvent::Char(rem[0] as char));
+                            i += 1;
+                        } else {
+                            i += 1;
                         }
                     }
                 }
@@ -1168,8 +1282,6 @@ fn play_track(
     let mut editing_seek = false;
     let mut seek_input = String::new();
     let mut quit = false;
-    let mut cached_cols = term_cols();
-    let mut last_cols_check = Instant::now();
 
     start_playback(
         backend,
@@ -1389,10 +1501,7 @@ fn play_track(
 
         if last_render.elapsed() >= Duration::from_millis(50) {
             last_render = Instant::now();
-            if last_cols_check.elapsed() >= Duration::from_millis(500) {
-                cached_cols = term_cols();
-                last_cols_check = Instant::now();
-            }
+            let (cols, rows) = term_size();
 
             let is_paused = paused.load(Ordering::Relaxed);
             let elapsed = if is_paused {
@@ -1567,17 +1676,21 @@ fn play_track(
             let frame = lines.join("\n");
             if frame != *last_frame {
                 *last_frame = frame;
-                let new_rows = count_visual_rows(&lines, cached_cols);
+                let new_rows = count_visual_rows(&lines, cols);
                 let mut out = String::from("\x1b[?2026h");
                 if *last_visual_rows > 0 {
-                    out.push_str(&format!("\x1b[{}A\r", *last_visual_rows));
+                    let up = (*last_visual_rows).min(rows.saturating_sub(1));
+                    if up > 0 {
+                        out.push_str(&format!("\x1b[{up}A\r"));
+                    } else {
+                        out.push('\r');
+                    }
                 }
                 for line in &lines {
                     out.push_str(line);
                     out.push_str("\x1b[K\n");
                 }
-                out.push_str("\x1b[J");
-                out.push_str("\x1b[?2026l");
+                out.push_str("\x1b[J\x1b[?2026l");
                 *last_visual_rows = new_rows;
                 let mut stdout = io::stdout();
                 let _ = stdout.write_all(out.as_bytes());
@@ -1596,6 +1709,11 @@ fn play_track(
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("hear {VERSION}");
+        return;
+    }
+
     let mut flags = HashSet::new();
     let mut files = Vec::new();
     let mut sort_mode: Option<String> = None;
@@ -1621,7 +1739,7 @@ fn main() {
     }
 
     if files.is_empty() {
-        println!("\x1b[1mhear\x1b[0m - terminal audio player & metadata viewer");
+        println!("\x1b[1mhear\x1b[0m {VERSION} - terminal audio player & metadata viewer");
         println!("Usage: hear [--shuffle] [--loop] [--no-viz] [-s|--sort <mode>] <file1> [file2 ...]");
         println!("Sort modes: longest | shortest | az | za");
         std::process::exit(1);
