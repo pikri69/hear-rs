@@ -27,13 +27,13 @@ cargo install hear
 Or directly from GitHub:
 
 ```bash
-cargo install --git [https://github.com/pikri69/hear-rs](https://github.com/pikri69/hear-rs)
+cargo install --git https://github.com/pikri69/hear-rs
 ```
 
 Or prebuilt binary for Termux (`aarch64`, no Rust required):
 
 ```bash
-curl -fsSL [https://github.com/pikri69/hear-rs/releases/latest/download/hear-aarch64-linux-android](https://github.com/pikri69/hear-rs/releases/latest/download/hear-aarch64-linux-android) -o "$PREFIX/bin/hear" && chmod +x "$PREFIX/bin/hear"
+curl -fsSL https://github.com/pikri69/hear-rs/releases/latest/download/hear-aarch64-linux-android -o "$PREFIX/bin/hear" && chmod +x "$PREFIX/bin/hear"
 ```
 
 ## Usage
