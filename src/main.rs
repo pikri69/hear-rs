@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -11,7 +11,17 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "0.4.2";
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::{MetadataOptions, StandardTagKey};
+use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
+use symphonia::default::{get_codecs, get_probe};
+
+const VERSION: &str = "0.4.3";
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 #[repr(C)]
@@ -225,7 +235,6 @@ struct TrackState {
 }
 
 struct ActiveProcs {
-    ffmpeg: Option<Child>,
     sink: Option<Child>,
     ipc_path: PathBuf,
 }
@@ -233,17 +242,12 @@ struct ActiveProcs {
 impl ActiveProcs {
     fn new(ipc_path: PathBuf) -> Self {
         Self {
-            ffmpeg: None,
             sink: None,
             ipc_path,
         }
     }
 
     fn kill_all(&mut self) {
-        if let Some(mut p) = self.ffmpeg.take() {
-            let _ = p.kill();
-            let _ = p.wait();
-        }
         if let Some(mut s) = self.sink.take() {
             let _ = s.kill();
             let _ = s.wait();
@@ -289,7 +293,7 @@ fn term_size() -> (usize, usize) {
     if ok {
         return ((ws.ws_col as usize).max(20), (ws.ws_row as usize).max(5));
     }
-    if let Ok(tty) = fs::File::open("/dev/tty") {
+    if let Ok(tty) = File::open("/dev/tty") {
         let ok_tty = unsafe {
             ioctl(tty.as_raw_fd(), TIOCGWINSZ, &mut ws as *mut WinSize) == 0 && ws.ws_col > 0
         };
@@ -491,33 +495,21 @@ fn fmt_time(sec: f64, show_cs: bool) -> String {
     }
 }
 
-fn parse_duration(err: &str) -> f64 {
-    for line in err.lines() {
-        if let Some(pos) = line.find("Duration:") {
-            let rest = line[pos + 9..].trim_start();
-            let token = rest.split(',').next().unwrap_or("").trim();
-            let parts: Vec<&str> = token.split(':').collect();
-            if parts.len() == 3 {
-                let h: f64 = parts[0].parse().unwrap_or(0.0);
-                let m: f64 = parts[1].parse().unwrap_or(0.0);
-                let s: f64 = parts[2].parse().unwrap_or(0.0);
-                return h * 3600.0 + m * 60.0 + s;
-            }
-        }
+fn open_symphonia(file: &str) -> Option<symphonia::core::probe::ProbeResult> {
+    let src = File::open(file).ok()?;
+    let mss = MediaSourceStream::new(Box::new(src), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = Path::new(file).extension().and_then(|s| s.to_str()) {
+        hint.with_extension(ext);
     }
-    0.0
-}
-
-fn get_duration(file: &str) -> f64 {
-    let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-i", file])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output();
-    match out {
-        Ok(o) => parse_duration(&String::from_utf8_lossy(&o.stderr)),
-        Err(_) => 0.0,
-    }
+    get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()
 }
 
 fn is_lyric_key(k: &str) -> bool {
@@ -530,129 +522,154 @@ fn is_lyric_key(k: &str) -> bool {
         || k == "©lyr"
 }
 
-fn parse_metadata(err: &str, file: &str) -> Metadata {
-    let mut meta = Metadata::fallback(file);
-    let fallback_title = meta.title.clone();
-    meta.duration = parse_duration(err);
-
-    for line in err.lines() {
-        if let Some(pos) = line.find("bitrate:") {
-            let rest = line[pos + 8..].trim();
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 2 && parts[1].eq_ignore_ascii_case("kb/s") {
-                meta.bitrate = format!("{} {}", parts[0], parts[1]);
-            }
-        }
-        if line.contains("Stream #0:") && line.contains("Audio:") {
-            if let Some(pos) = line.find("Audio:") {
-                let after = line[pos + 6..].trim();
-                let segs: Vec<&str> = after.split(',').map(|s| s.trim()).collect();
-                if let Some(first) = segs.first() {
-                    if let Some(codec) = first.split_whitespace().next() {
-                        meta.codec = codec.to_uppercase();
-                    }
-                }
-                for seg in &segs[1..] {
-                    if seg.ends_with("Hz") {
-                        if let Some(num_str) = seg.split_whitespace().next() {
-                            if let Ok(sr) = num_str.parse::<u32>() {
-                                meta.sample_rate_num = sr as f64;
-                                meta.sample_rate = format!("{sr} Hz");
-                            }
-                        }
-                    } else if meta.channels.is_empty()
-                        && (seg.contains("mono")
-                            || seg.contains("stereo")
-                            || seg.contains("channels")
-                            || seg.contains(".1"))
-                    {
-                        meta.channels = (*seg).to_string();
-                    } else if meta.encoding.is_empty() && !meta.channels.is_empty() {
-                        let fmt_tok = seg.split_whitespace().next().unwrap_or(seg);
-                        meta.encoding = format!("{} ({})", meta.codec, fmt_tok);
-                    }
-                }
-                if meta.encoding.is_empty() && !meta.codec.is_empty() {
-                    meta.encoding = meta.codec.clone();
-                }
-            }
-        }
-    }
-
-    let mut in_meta = false;
-    let mut last_key = String::new();
-    for line in err.lines() {
-        let trimmed = line.trim();
-        if trimmed == "Metadata:" {
-            in_meta = true;
+fn apply_meta_rev(rev: &symphonia::core::meta::MetadataRevision, meta: &mut Metadata, fallback_title: &str) {
+    for tag in rev.tags() {
+        let val = tag.value.to_string();
+        let v = val.trim();
+        if v.is_empty() {
             continue;
         }
-        if in_meta
-            && (trimmed.starts_with("Duration:")
-                || trimmed.starts_with("Stream #")
-                || trimmed.starts_with("Chapter #")
-                || trimmed.starts_with("Program "))
-        {
-            in_meta = false;
-            continue;
-        }
-        if !in_meta {
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix(':') {
-            if is_lyric_key(&last_key) {
-                meta.lyrics.push('\n');
-                meta.lyrics.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-                continue;
-            }
-        }
-
-        if let Some((k_raw, v_raw)) = line.split_once(':') {
-            let k = k_raw.trim().to_lowercase();
-            let v = v_raw.trim();
-            if k.is_empty() {
-                continue;
-            }
-            last_key = k.clone();
-            match k.as_str() {
-                "title" if meta.title == fallback_title => {
-                    if !v.is_empty() {
-                        meta.title = v.to_string();
-                    }
+        let k_low = tag.key.trim().to_lowercase();
+        match tag.std_key {
+            Some(StandardTagKey::TrackTitle) => {
+                if meta.title == fallback_title {
+                    meta.title = v.to_string();
                 }
-                "artist" if meta.artist.is_none() => meta.artist = Some(v.to_string()),
-                "album" if meta.album.is_none() => meta.album = Some(v.to_string()),
-                "track" if meta.track.is_none() => meta.track = Some(v.to_string()),
-                "genre" if meta.genre.is_none() => meta.genre = Some(v.to_string()),
-                "date" | "year" if meta.year.is_none() => {
-                    meta.year = Some(v.chars().take(4).collect());
+            }
+            Some(StandardTagKey::Artist) if meta.artist.is_none() => {
+                meta.artist = Some(v.to_string());
+            }
+            Some(StandardTagKey::Album) if meta.album.is_none() => {
+                meta.album = Some(v.to_string());
+            }
+            Some(StandardTagKey::TrackNumber) if meta.track.is_none() => {
+                meta.track = Some(v.to_string());
+            }
+            Some(StandardTagKey::Genre) if meta.genre.is_none() => {
+                meta.genre = Some(v.to_string());
+            }
+            Some(StandardTagKey::Date) if meta.year.is_none() => {
+                meta.year = Some(v.chars().take(4).collect());
+            }
+            Some(StandardTagKey::Lyrics) => {
+                if !meta.lyrics.is_empty() {
+                    meta.lyrics.push('\n');
                 }
-                "replaygain_track_gain" => meta.replay_gain = v.to_string(),
-                _ if is_lyric_key(&k) => {
+                meta.lyrics.push_str(v);
+            }
+            Some(StandardTagKey::ReplayGainTrackGain) => {
+                meta.replay_gain = v.to_string();
+            }
+            _ => {
+                if is_lyric_key(&k_low) {
                     if !meta.lyrics.is_empty() {
                         meta.lyrics.push('\n');
                     }
                     meta.lyrics.push_str(v);
+                } else if k_low == "year" && meta.year.is_none() {
+                    meta.year = Some(v.chars().take(4).collect());
+                } else if k_low == "title" && meta.title == fallback_title {
+                    meta.title = v.to_string();
+                } else if k_low == "artist" && meta.artist.is_none() {
+                    meta.artist = Some(v.to_string());
+                } else if k_low == "album" && meta.album.is_none() {
+                    meta.album = Some(v.to_string());
+                } else if k_low == "genre" && meta.genre.is_none() {
+                    meta.genre = Some(v.to_string());
                 }
-                _ => {}
             }
+        }
+    }
+}
+
+fn get_duration(file: &str) -> f64 {
+    let Some(probed) = open_symphonia(file) else {
+        return 0.0;
+    };
+    let Some(track) = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+    else {
+        return 0.0;
+    };
+    let cp = &track.codec_params;
+    if let (Some(n_frames), Some(tb)) = (cp.n_frames, cp.time_base) {
+        let t = tb.calc_time(n_frames);
+        return t.seconds as f64 + t.frac;
+    }
+    if let (Some(n_frames), Some(sr)) = (cp.n_frames, cp.sample_rate) {
+        if sr > 0 {
+            return n_frames as f64 / sr as f64;
+        }
+    }
+    0.0
+}
+
+fn fetch_metadata(file: &str) -> Metadata {
+    let mut meta = Metadata::fallback(file);
+    let fallback_title = meta.title.clone();
+    let file_len = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+
+    let Some(mut probed) = open_symphonia(file) else {
+        return meta;
+    };
+
+    if let Some(m) = probed.metadata.get() {
+        if let Some(rev) = m.current() {
+            apply_meta_rev(rev, &mut meta, &fallback_title);
+        }
+    }
+    if let Some(rev) = probed.format.metadata().current() {
+        apply_meta_rev(rev, &mut meta, &fallback_title);
+    }
+
+    if let Some(track) = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+    {
+        let cp = &track.codec_params;
+        if let Some(sr) = cp.sample_rate {
+            meta.sample_rate_num = sr as f64;
+            meta.sample_rate = format!("{sr} Hz");
+        }
+        if let Some(ch) = cp.channels {
+            meta.channels = match ch.count() {
+                1 => "mono".to_string(),
+                2 => "stereo".to_string(),
+                n => format!("{n} channels"),
+            };
+        }
+        if let Some(n_frames) = cp.n_frames {
+            if let Some(tb) = cp.time_base {
+                let t = tb.calc_time(n_frames);
+                meta.duration = t.seconds as f64 + t.frac;
+            } else if let Some(sr) = cp.sample_rate {
+                if sr > 0 {
+                    meta.duration = n_frames as f64 / sr as f64;
+                }
+            }
+        }
+        if meta.duration > 0.1 && file_len > 0 {
+            let kbps = ((file_len as f64 * 8.0) / meta.duration / 1000.0).round() as u64;
+            if kbps > 0 {
+                meta.bitrate = format!("{kbps} kb/s");
+            }
+        }
+        if let Some(ext) = Path::new(file).extension().and_then(|s| s.to_str()) {
+            meta.codec = ext.to_uppercase();
+            meta.encoding = if let Some(bps) = cp.bits_per_sample {
+                format!("{} ({bps}-bit)", meta.codec)
+            } else {
+                meta.codec.clone()
+            };
         }
     }
 
     meta
-}
-
-fn fetch_metadata(file: &str) -> Metadata {
-    match Command::new("ffmpeg")
-        .args(["-hide_banner", "-i", file])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(out) => parse_metadata(&String::from_utf8_lossy(&out.stderr), file),
-        Err(_) => Metadata::fallback(file),
-    }
 }
 
 fn dist_sq(a: [u8; 3], b: [u8; 3]) -> i64 {
@@ -806,14 +823,20 @@ fn rainbow_text(text: &str) -> String {
     // Gradien kalem (cyan -> biru -> ungu lembut) ala tokyonight-moon
     let base_h = 0.52f32;
     let range_h = 0.24f32;
-    let max_cols = text.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(1) as f32;
+    let max_cols = text
+        .lines()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
     let total_rows = text.lines().count().max(1) as f32;
     for (row, line) in text.lines().enumerate() {
         for (col, ch) in line.chars().enumerate() {
             if ch.is_whitespace() {
                 out.push(ch);
             } else {
-                let t = ((col as f32 / max_cols) * 0.75 + (row as f32 / total_rows) * 0.25).clamp(0.0, 1.0);
+                let t = ((col as f32 / max_cols) * 0.75 + (row as f32 / total_rows) * 0.25)
+                    .clamp(0.0, 1.0);
                 let h = (base_h + t * range_h).rem_euclid(1.0);
                 let [r, g, b] = hsl_to_rgb(h, 0.52, 0.74);
                 out.push_str(&format!("\x1b[38;2;{r};{g};{b}m{ch}"));
@@ -866,52 +889,110 @@ fn render_palette(palette: &[PaletteEntry]) -> String {
     format!("{blocks}  {}", hexes.join(" "))
 }
 
-fn fetch_waveform(file: &str, bars: usize) -> Vec<f32> {
-    let out = match Command::new("ffmpeg")
-        .args([
-            "-v", "error", "-i", file, "-vn", "-sn", "-dn", "-ac", "1", "-ar", "500", "-f", "s16le",
-            "-",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    {
-        Ok(o) if o.status.success() => o.stdout,
-        _ => return Vec::new(),
+fn fetch_waveform(file: &str, bars: usize, stop: &AtomicBool) -> Vec<f32> {
+    if bars == 0 {
+        return Vec::new();
+    }
+    let Some(mut probed) = open_symphonia(file) else {
+        return Vec::new();
+    };
+    let Some(track) = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .cloned()
+    else {
+        return Vec::new();
+    };
+    let track_id = track.id;
+    let total_frames = track.codec_params.n_frames.unwrap_or(0);
+    let Ok(mut decoder) = get_codecs().make(&track.codec_params, &DecoderOptions::default()) else {
+        return Vec::new();
     };
 
-    if out.len() < bars * 2 {
-        return vec![0.15; bars];
-    }
+    // Jika total_frames diketahui, akumulasi langsung ke `bars` bucket (hemat RAM)
+    let mut bucket_sq = vec![0.0f64; bars];
+    let mut bucket_cnt = vec![0u64; bars];
+    // Fallback jika container tidak mencantumkan n_frames
+    let mut dyn_peaks = Vec::<f32>::new();
+    let mut dyn_sum_sq = 0.0f64;
+    let mut dyn_cnt = 0u64;
+    let dyn_chunk = 2048u64;
 
-    let samples: Vec<f32> = out
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-        .collect();
-    let bucket = (samples.len() / bars).max(1);
-    let mut peaks = Vec::with_capacity(bars);
-    let mut max_peak = 0.001f32;
+    let mut frame_pos = 0u64;
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
-    for b in 0..bars {
-        let start = b * bucket;
-        let end = (start + bucket).min(samples.len());
-        let mut sum_sq = 0.0f32;
-        let count = end.saturating_sub(start);
-        for &v in &samples[start..end] {
-            sum_sq += v * v;
-        }
-        let rms = if count > 0 {
-            (sum_sq / count as f32).sqrt()
-        } else {
-            0.0
+    while !stop.load(Ordering::Relaxed) {
+        let packet = match probed.format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(_)) => break,
+            Err(_) => break,
         };
-        if rms > max_peak {
-            max_peak = rms;
+        if packet.track_id() != track_id {
+            continue;
         }
-        peaks.push(rms);
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(_) => break,
+        };
+        let spec = *decoded.spec();
+        let ch = spec.channels.count().max(1);
+        let need_new = sample_buf
+            .as_ref()
+            .map(|b| b.capacity() < decoded.capacity())
+            .unwrap_or(true);
+        if need_new {
+            sample_buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        }
+        let sbuf = sample_buf.as_mut().unwrap();
+        sbuf.copy_interleaved_ref(decoded);
+        let samples = sbuf.samples();
+
+        for frame in samples.chunks_exact(ch) {
+            let mut mono = 0.0f64;
+            for &s in frame {
+                mono += s as f64;
+            }
+            mono /= ch as f64;
+            let sq = mono * mono;
+            if total_frames > 0 {
+                let bi = (((frame_pos as f64) / (total_frames as f64)) * (bars as f64)) as usize;
+                let bi = bi.min(bars - 1);
+                bucket_sq[bi] += sq;
+                bucket_cnt[bi] += 1;
+            } else {
+                dyn_sum_sq += sq;
+                dyn_cnt += 1;
+                if dyn_cnt >= dyn_chunk {
+                    dyn_peaks.push((dyn_sum_sq / dyn_cnt as f64).sqrt() as f32);
+                    dyn_sum_sq = 0.0;
+                    dyn_cnt = 0;
+                }
+            }
+            frame_pos += 1;
+        }
     }
 
-    peaks
+    let raw_peaks: Vec<f32> = if total_frames > 0 {
+        bucket_sq
+            .into_iter()
+            .zip(bucket_cnt)
+            .map(|(sq, c)| if c > 0 { (sq / c as f64).sqrt() as f32 } else { 0.0 })
+            .collect()
+    } else {
+        if dyn_cnt > 0 {
+            dyn_peaks.push((dyn_sum_sq / dyn_cnt as f64).sqrt() as f32);
+        }
+        if dyn_peaks.is_empty() {
+            return vec![0.15; bars];
+        }
+        resample_waveform(&dyn_peaks, bars)
+    };
+
+    let max_peak = raw_peaks.iter().copied().fold(0.001f32, f32::max);
+    raw_peaks
         .into_iter()
         .map(|p| (p / max_peak).clamp(0.08, 1.0))
         .collect()
@@ -1691,35 +1772,6 @@ fn start_playback(
             }
         }
         Backend::Pacat | Backend::Aplay | Backend::Play => {
-            let mut ffmpeg = match Command::new("ffmpeg")
-                .args([
-                    "-v",
-                    "error",
-                    "-re",
-                    "-ss",
-                    &offset_str,
-                    "-i",
-                    file,
-                    "-vn",
-                    "-f",
-                    "s16le",
-                    "-acodec",
-                    "pcm_s16le",
-                    "-ar",
-                    "44100",
-                    "-ac",
-                    "2",
-                    "-",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(_) => return,
-            };
-
             let sink = match backend {
                 Backend::Pacat => Command::new("pacat")
                     .args([
@@ -1759,30 +1811,49 @@ fn start_playback(
             };
 
             let Ok(mut sink_child) = sink else {
-                let _ = ffmpeg.kill();
-                let _ = ffmpeg.wait();
                 return;
             };
+            let sink_in = sink_child.stdin.take();
+            procs.lock().unwrap().sink = Some(sink_child);
 
-            let mut ff_out = ffmpeg.stdout.take();
-            let mut sink_in = sink_child.stdin.take();
-
-            {
-                let mut p = procs.lock().unwrap();
-                p.ffmpeg = Some(ffmpeg);
-                p.sink = Some(sink_child);
-            }
-
+            let file_owned = file.to_string();
             thread::spawn(move || {
-                let Some(mut reader) = ff_out.take() else {
+                let Some(mut writer) = sink_in else {
                     return;
                 };
-                let Some(mut writer) = sink_in.take() else {
+                let Some(mut probed) = open_symphonia(&file_owned) else {
+                    return;
+                };
+                let Some(track) = probed
+                    .format
+                    .tracks()
+                    .iter()
+                    .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+                    .cloned()
+                else {
+                    return;
+                };
+                let track_id = track.id;
+                let Ok(mut decoder) =
+                    get_codecs().make(&track.codec_params, &DecoderOptions::default())
+                else {
                     return;
                 };
 
-                let mut buf = [0u8; 4096];
-                let mut rem = Vec::<u8>::with_capacity(8);
+                if offset > 0.05 {
+                    let _ = probed.format.seek(
+                        SeekMode::Coarse,
+                        SeekTo::Time {
+                            time: Time::from(offset),
+                            track_id: Some(track_id),
+                        },
+                    );
+                }
+
+                let mut sample_buf: Option<SampleBuffer<i16>> = None;
+                let mut pcm_bytes = Vec::<u8>::with_capacity(8192);
+                let out_sr = 44100.0f64;
+                let mut src_pos = 0.0f64;
 
                 loop {
                     if stopped.load(Ordering::Relaxed)
@@ -1791,15 +1862,35 @@ fn start_playback(
                     {
                         break;
                     }
-                    let n = match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => n,
+                    let packet = match probed.format.next_packet() {
+                        Ok(p) => p,
+                        Err(SymphoniaError::IoError(_)) => break,
+                        Err(_) => break,
+                    };
+                    if packet.track_id() != track_id {
+                        continue;
+                    }
+                    let decoded = match decoder.decode(&packet) {
+                        Ok(d) => d,
+                        Err(SymphoniaError::DecodeError(_)) => continue,
                         Err(_) => break,
                     };
 
-                    rem.extend_from_slice(&buf[..n]);
-                    let aligned = rem.len() - (rem.len() % 4);
-                    if aligned == 0 {
+                    let spec = *decoded.spec();
+                    let ch = spec.channels.count().max(1);
+                    let in_sr = spec.rate.max(1) as f64;
+                    let need_new = sample_buf
+                        .as_ref()
+                        .map(|b| b.capacity() < decoded.capacity())
+                        .unwrap_or(true);
+                    if need_new {
+                        sample_buf = Some(SampleBuffer::<i16>::new(decoded.capacity() as u64, spec));
+                    }
+                    let sbuf = sample_buf.as_mut().unwrap();
+                    sbuf.copy_interleaved_ref(decoded);
+                    let samples = sbuf.samples();
+                    let frames = samples.len() / ch;
+                    if frames == 0 {
                         continue;
                     }
 
@@ -1807,34 +1898,48 @@ fn start_playback(
                     let mut max_l = 0.0f32;
                     let mut max_r = 0.0f32;
                     let mut clips = 0u64;
+                    pcm_bytes.clear();
 
-                    for frame in rem[..aligned].chunks_exact_mut(4) {
-                        let mut l = i16::from_le_bytes([frame[0], frame[1]]) as i32;
-                        let mut r = i16::from_le_bytes([frame[2], frame[3]]) as i32;
+                    let step = in_sr / out_sr;
+                    while src_pos < frames as f64 {
+                        let i0 = src_pos as usize;
+                        let i1 = (i0 + 1).min(frames - 1);
+                        let frac = src_pos - i0 as f64;
+
+                        let l0 = samples[i0 * ch] as f64;
+                        let r0 = if ch >= 2 {
+                            samples[i0 * ch + 1] as f64
+                        } else {
+                            l0
+                        };
+                        let l1 = samples[i1 * ch] as f64;
+                        let r1 = if ch >= 2 {
+                            samples[i1 * ch + 1] as f64
+                        } else {
+                            l1
+                        };
+
+                        let mut l = (l0 + (l1 - l0) * frac).round() as i32;
+                        let mut r = (r0 + (r1 - r0) * frac).round() as i32;
                         if vol_pct != 100 {
                             l = (l * vol_pct as i32) / 100;
                             r = (r * vol_pct as i32) / 100;
-                            if l > 32767 {
-                                l = 32767;
-                                clips += 1;
-                            } else if l < -32768 {
-                                l = -32768;
-                                clips += 1;
-                            }
-                            if r > 32767 {
-                                r = 32767;
-                                clips += 1;
-                            } else if r < -32768 {
-                                r = -32768;
-                                clips += 1;
-                            }
-                            let lb = (l as i16).to_le_bytes();
-                            let rb = (r as i16).to_le_bytes();
-                            frame[0] = lb[0];
-                            frame[1] = lb[1];
-                            frame[2] = rb[0];
-                            frame[3] = rb[1];
                         }
+                        if l > 32767 {
+                            l = 32767;
+                            clips += 1;
+                        } else if l < -32768 {
+                            l = -32768;
+                            clips += 1;
+                        }
+                        if r > 32767 {
+                            r = 32767;
+                            clips += 1;
+                        } else if r < -32768 {
+                            r = -32768;
+                            clips += 1;
+                        }
+
                         let al = l.unsigned_abs() as f32 / 32768.0;
                         let ar = r.unsigned_abs() as f32 / 32768.0;
                         if al > max_l {
@@ -1843,7 +1948,12 @@ fn start_playback(
                         if ar > max_r {
                             max_r = ar;
                         }
+
+                        pcm_bytes.extend_from_slice(&(l as i16).to_le_bytes());
+                        pcm_bytes.extend_from_slice(&(r as i16).to_le_bytes());
+                        src_pos += step;
                     }
+                    src_pos -= frames as f64;
 
                     {
                         let mut st = state.lock().unwrap();
@@ -1854,10 +1964,9 @@ fn start_playback(
                         st.clip_count += clips;
                     }
 
-                    if writer.write_all(&rem[..aligned]).is_err() {
+                    if !pcm_bytes.is_empty() && writer.write_all(&pcm_bytes).is_err() {
                         break;
                     }
-                    rem.drain(..aligned);
                 }
 
                 drop(writer);
@@ -1953,7 +2062,7 @@ fn play_track(
         let f = file.to_string();
         let stop = Arc::clone(&stopped);
         thread::spawn(move || {
-            let w = fetch_waveform(&f, 64);
+            let w = fetch_waveform(&f, 64, &stop);
             if stop.load(Ordering::Relaxed) {
                 return;
             }
@@ -2717,7 +2826,9 @@ fn main() {
     };
 
     let mut queue = sort_queue(files, sort_mode.as_deref());
-    if flags.contains("--shuffle") && !matches!(sort_mode.as_deref(), Some("random" | "rand" | "shuffle")) {
+    if flags.contains("--shuffle")
+        && !matches!(sort_mode.as_deref(), Some("random" | "rand" | "shuffle"))
+    {
         shuffle_vec(&mut queue);
     }
 
