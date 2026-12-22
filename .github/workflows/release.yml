@@ -82,3 +82,27 @@ jobs:
               --title "hear $TAG" \
               --generate-notes
           fi
+
+  release-windows:
+    needs: release-android
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows x64 binary
+        run: cargo build --release --locked
+      - name: Rename and checksum
+        shell: pwsh
+        run: |
+          Copy-Item target\release\hear.exe hear-x86_64-pc-windows-msvc.exe
+          $hash = (Get-FileHash hear-x86_64-pc-windows-msvc.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  hear-x86_64-pc-windows-msvc.exe" | Out-File -Encoding ascii hear-x86_64-pc-windows-msvc.exe.sha256
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event.inputs.tag }}" -ne "") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          gh release upload "$tag" hear-x86_64-pc-windows-msvc.exe hear-x86_64-pc-windows-msvc.exe.sha256 --clobber

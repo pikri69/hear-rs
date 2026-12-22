@@ -2,8 +2,10 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -21,43 +23,8 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 use symphonia::default::{get_codecs, get_probe};
 
-const VERSION: &str = "0.4.5";
+const VERSION: &str = "0.4.6";
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct WinSize {
-    ws_row: u16,
-    ws_col: u16,
-    ws_xpixel: u16,
-    ws_ypixel: u16,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Termios {
-    c_iflag: u32,
-    c_oflag: u32,
-    c_cflag: u32,
-    c_lflag: u32,
-    c_line: u8,
-    c_cc: [u8; 64],
-}
-
-const TCSANOW: i32 = 0;
-const ISIG: u32 = 0x0001;
-const ICANON: u32 = 0x0002;
-const ECHO: u32 = 0x0008;
-const IEXTEN: u32 = 0x8000;
-const VTIME: usize = 5;
-const VMIN: usize = 6;
-const TIOCGWINSZ: i32 = 0x5413;
-
-extern "C" {
-    fn tcgetattr(fd: i32, termios: *mut Termios) -> i32;
-    fn tcsetattr(fd: i32, optional_actions: i32, termios: *const Termios) -> i32;
-    fn ioctl(fd: i32, request: i32, ...) -> i32;
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Backend {
@@ -176,35 +143,14 @@ struct PaletteEntry {
     count: usize,
 }
 
-struct RawGuard {
-    orig: Option<Termios>,
-}
+struct RawGuard;
 
 impl RawGuard {
     fn enable() -> Self {
-        let mut orig = Termios {
-            c_iflag: 0,
-            c_oflag: 0,
-            c_cflag: 0,
-            c_lflag: 0,
-            c_line: 0,
-            c_cc: [0u8; 64],
-        };
-        let saved = unsafe {
-            if tcgetattr(0, &mut orig) == 0 {
-                let mut raw = orig;
-                raw.c_lflag &= !(ICANON | ECHO | ISIG | IEXTEN);
-                raw.c_cc[VMIN] = 0;
-                raw.c_cc[VTIME] = 0;
-                let _ = tcsetattr(0, TCSANOW, &raw);
-                Some(orig)
-            } else {
-                None
-            }
-        };
+        let _ = terminal::enable_raw_mode();
         let _ = io::stdout().write_all(b"\x1b[?25l");
         let _ = io::stdout().flush();
-        Self { orig: saved }
+        Self
     }
 }
 
@@ -212,11 +158,7 @@ impl Drop for RawGuard {
     fn drop(&mut self) {
         let _ = io::stdout().write_all(b"\x1b[?2026l\x1b[?25h\n");
         let _ = io::stdout().flush();
-        if let Some(orig) = self.orig {
-            unsafe {
-                let _ = tcsetattr(0, TCSANOW, &orig);
-            }
-        }
+        let _ = terminal::disable_raw_mode();
     }
 }
 
@@ -257,7 +199,8 @@ impl ActiveProcs {
 }
 
 fn has_cmd(cmd: &str) -> bool {
-    Command::new("which")
+    let checker = if cfg!(windows) { "where" } else { "which" };
+    Command::new(checker)
         .arg(cmd)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -283,22 +226,9 @@ fn detect_backend() -> Option<Backend> {
 }
 
 fn term_size() -> (usize, usize) {
-    let mut ws = WinSize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let ok = unsafe { ioctl(1, TIOCGWINSZ, &mut ws as *mut WinSize) == 0 && ws.ws_col > 0 };
-    if ok {
-        return ((ws.ws_col as usize).max(20), (ws.ws_row as usize).max(5));
-    }
-    if let Ok(tty) = File::open("/dev/tty") {
-        let ok_tty = unsafe {
-            ioctl(tty.as_raw_fd(), TIOCGWINSZ, &mut ws as *mut WinSize) == 0 && ws.ws_col > 0
-        };
-        if ok_tty {
-            return ((ws.ws_col as usize).max(20), (ws.ws_row as usize).max(5));
+    if let Ok((c, r)) = terminal::size() {
+        if c > 0 && r > 0 {
+            return ((c as usize).max(20), (r as usize).max(5));
         }
     }
     let cols = env::var("COLUMNS")
@@ -1511,12 +1441,22 @@ fn render_vu_meter(peak_l: f32, peak_r: f32) -> String {
 }
 
 fn send_mpv_cmd(ipc_path: &Path, json_cmd: &str) {
-    if !ipc_path.exists() {
-        return;
+    #[cfg(unix)]
+    {
+        if !ipc_path.exists() {
+            return;
+        }
+        if let Ok(mut stream) = UnixStream::connect(ipc_path) {
+            let _ = writeln!(stream, "{json_cmd}");
+            let _ = stream.flush();
+        }
     }
-    if let Ok(mut stream) = UnixStream::connect(ipc_path) {
-        let _ = writeln!(stream, "{json_cmd}");
-        let _ = stream.flush();
+    #[cfg(windows)]
+    {
+        if let Ok(mut pipe) = fs::OpenOptions::new().write(true).open(ipc_path) {
+            let _ = writeln!(pipe, "{json_cmd}");
+            let _ = pipe.flush();
+        }
     }
 }
 
@@ -1538,76 +1478,32 @@ enum KeyEvent {
 
 fn spawn_input_reader(tx: mpsc::Sender<KeyEvent>, stop: Arc<AtomicBool>) {
     thread::spawn(move || {
-        let mut stdin = io::stdin();
-        let mut buf = [0u8; 32];
         while !stop.load(Ordering::Relaxed) {
-            match stdin.read(&mut buf) {
-                Ok(0) => {
-                    thread::sleep(Duration::from_millis(12));
-                }
-                Ok(n) => {
-                    let slice = &buf[..n];
-                    let mut i = 0;
-                    while i < slice.len() {
-                        let rem = &slice[i..];
-                        if rem[0] == 3 {
-                            let _ = tx.send(KeyEvent::CtrlC);
-                            i += 1;
-                        } else if rem[0] == 12 {
-                            let _ = tx.send(KeyEvent::CtrlL);
-                            i += 1;
-                        } else if rem[0] == b' ' {
-                            let _ = tx.send(KeyEvent::Space);
-                            i += 1;
-                        } else if rem[0] == b'\r' || rem[0] == b'\n' {
-                            let _ = tx.send(KeyEvent::Enter);
-                            i += 1;
-                        } else if rem[0] == 127 || rem[0] == 8 {
-                            let _ = tx.send(KeyEvent::Backspace);
-                            i += 1;
-                        } else if rem.starts_with(b"\x1b[1;5C") {
-                            let _ = tx.send(KeyEvent::CtrlRight);
-                            i += 6;
-                        } else if rem.starts_with(b"\x1b[1;5D") {
-                            let _ = tx.send(KeyEvent::CtrlLeft);
-                            i += 6;
-                        } else if rem.starts_with(b"\x1bOC") {
-                            let _ = tx.send(KeyEvent::CtrlRight);
-                            i += 3;
-                        } else if rem.starts_with(b"\x1bOD") {
-                            let _ = tx.send(KeyEvent::CtrlLeft);
-                            i += 3;
-                        } else if rem.starts_with(b"\x1b[A") || rem.starts_with(b"\x1bOA") {
-                            let _ = tx.send(KeyEvent::Up);
-                            i += 3;
-                        } else if rem.starts_with(b"\x1b[B") || rem.starts_with(b"\x1bOB") {
-                            let _ = tx.send(KeyEvent::Down);
-                            i += 3;
-                        } else if rem.starts_with(b"\x1b[C") {
-                            let _ = tx.send(KeyEvent::Right);
-                            i += 3;
-                        } else if rem.starts_with(b"\x1b[D") {
-                            let _ = tx.send(KeyEvent::Left);
-                            i += 3;
-                        } else if rem.starts_with(b"\x1b[") && rem.len() >= 3 {
-                            let mut j = 2;
-                            while j < rem.len() && !rem[j].is_ascii_alphabetic() {
-                                j += 1;
-                            }
-                            i += (j + 1).min(rem.len());
-                        } else if rem[0] == 27 {
-                            let _ = tx.send(KeyEvent::Esc);
-                            i += 1;
-                        } else if rem[0].is_ascii_graphic() {
-                            let _ = tx.send(KeyEvent::Char(rem[0] as char));
-                            i += 1;
-                        } else {
-                            i += 1;
-                        }
+            if event::poll(Duration::from_millis(20)).unwrap_or(false) {
+                if let Ok(Event::Key(k)) = event::read() {
+                    if k.kind != KeyEventKind::Press {
+                        continue;
                     }
-                }
-                Err(_) => {
-                    thread::sleep(Duration::from_millis(12));
+                    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+                    let ev = match k.code {
+                        KeyCode::Char('c') if ctrl => Some(KeyEvent::CtrlC),
+                        KeyCode::Char('l') if ctrl => Some(KeyEvent::CtrlL),
+                        KeyCode::Char(' ') => Some(KeyEvent::Space),
+                        KeyCode::Enter => Some(KeyEvent::Enter),
+                        KeyCode::Esc => Some(KeyEvent::Esc),
+                        KeyCode::Backspace => Some(KeyEvent::Backspace),
+                        KeyCode::Up => Some(KeyEvent::Up),
+                        KeyCode::Down => Some(KeyEvent::Down),
+                        KeyCode::Left if ctrl => Some(KeyEvent::CtrlLeft),
+                        KeyCode::Right if ctrl => Some(KeyEvent::CtrlRight),
+                        KeyCode::Left => Some(KeyEvent::Left),
+                        KeyCode::Right => Some(KeyEvent::Right),
+                        KeyCode::Char(c) => Some(KeyEvent::Char(c)),
+                        _ => None,
+                    };
+                    if let Some(e) = ev {
+                        let _ = tx.send(e);
+                    }
                 }
             }
         }
@@ -2034,7 +1930,10 @@ fn play_track(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_uppercase();
+    #[cfg(unix)]
     let ipc_path = env::temp_dir().join(format!("hear-mpv-{}.sock", std::process::id()));
+    #[cfg(windows)]
+    let ipc_path = PathBuf::from(format!(r"\\.\pipe\hear-mpv-{}", std::process::id()));
 
     let state = Arc::new(Mutex::new(TrackState {
         meta: Metadata::fallback(file),
