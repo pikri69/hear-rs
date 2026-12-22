@@ -1,6 +1,6 @@
 [package]
 name = "hear"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2021"
 authors = ["pikri69 <fiqrialzulhaq@gmail.com>"]
 description = "Fast terminal audio player with waveform, cover palette, and synced lyrics"
@@ -9,9 +9,29 @@ repository = "https://github.com/pikri69/hear-rs"
 readme = "README.md"
 keywords = ["audio", "music", "player", "cli", "lyrics"]
 categories = ["command-line-utilities", "multimedia::audio"]
-exclude = ["hear", "*.png"]
+exclude = [
+    "hear",
+    "hear-*",
+    "*.exe",
+    "*.sha256",
+    "*.png",
+    "*.jpg",
+    "*.webp",
+    "*.mp3",
+    "*.m4a",
+    "*.flac",
+    "*.ogg",
+    "*.wav",
+    "*.lrc",
+    ".github",
+]
 
 [dependencies]
-symphonia = { version = "0.5", default-features = false, features = ["aac", "flac", "isomp4", "mp3", "ogg", "vorbis", "wav"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+symphonia = { version = "0.5", default-features = false, features = ["aac", "adpcm", "aiff", "alac", "ape", "caf", "flac", "id3v1", "id3v2", "isomp4", "mkv", "mp1", "mp2", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 crossterm = "0.28"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

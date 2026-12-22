@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Versi hear yang mau dites (kosongkan untuk versi terbaru)"
+        description: "Version of hear to test (leave empty for latest)"
         required: false
         default: ""
         type: string
@@ -17,17 +17,29 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: dtolnay/rust-toolchain@stable
+
       - name: Install hear from crates.io
         env:
           CRATE_VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
           if [ -n "$CRATE_VERSION" ]; then
             cargo install hear --version "$CRATE_VERSION"
           else
             cargo install hear
           fi
+
       - name: Verify installed binary
         run: |
+          set -euo pipefail
           which hear
           hear --version
-          hear || true
+          hear --help
+          set +e
+          hear
+          code=$?
+          set -e
+          if [ "$code" -ne 1 ]; then
+            echo "Expected exit code 1 when called with no args, got $code" >&2
+            exit 1
+          fi

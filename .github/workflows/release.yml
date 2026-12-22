@@ -1,4 +1,4 @@
-name: Release Android binary
+name: Release binaries
 
 on:
   push:
@@ -7,35 +7,70 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag rilis yang sudah ada (mis. v0.4.0)"
+        description: "Existing release tag (e.g. v0.4.7)"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release-android:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Determine tag
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           if [ -n "$INPUT_TAG" ]; then
-            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+            TAG="$INPUT_TAG"
           else
-            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            TAG="$REF_NAME"
           fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:
           ref: ${{ steps.meta.outputs.tag }}
 
+      - name: Verify tag matches Cargo.toml on tag push
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG_VER="${TAG#v}"
+          PKG_VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "Tag version ($TAG_VER) does not match Cargo.toml version ($PKG_VER)" >&2
+            exit 1
+          fi
+          echo "Verified version: $PKG_VER"
+
+  build-android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android
 
       - name: Cross-compile for Termux (aarch64-linux-android)
         run: |
@@ -45,7 +80,7 @@ jobs:
             NDK=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk"/* | sort -V | tail -n 1)
           fi
           if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
-            echo "Android NDK tidak ditemukan di runner" >&2
+            echo "Android NDK not found on runner" >&2
             exit 1
           fi
           BIN_DIR="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -55,54 +90,104 @@ jobs:
           fi
           echo "Using linker: $LINKER"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
-          cargo build --release --target aarch64-linux-android
-          cp target/aarch64-linux-android/release/hear hear-aarch64-linux-android
-          if [ -x "$BIN_DIR/llvm-strip" ]; then
-            "$BIN_DIR/llvm-strip" hear-aarch64-linux-android
+          export CC_aarch64_linux_android="$LINKER"
+          if [ -x "$BIN_DIR/llvm-ar" ]; then
+            export AR_aarch64_linux_android="$BIN_DIR/llvm-ar"
           fi
-          sha256sum hear-aarch64-linux-android > hear-aarch64-linux-android.sha256
+          cargo build --release --target aarch64-linux-android
+          mkdir -p dist
+          cp target/aarch64-linux-android/release/hear dist/hear-aarch64-linux-android
+          if [ -x "$BIN_DIR/llvm-strip" ]; then
+            "$BIN_DIR/llvm-strip" dist/hear-aarch64-linux-android
+          fi
+          (cd dist && sha256sum hear-aarch64-linux-android > hear-aarch64-linux-android.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/*
+          if-no-files-found: error
+
+  build-linux:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux x86_64 binary
+        run: |
+          set -euo pipefail
+          cargo build --release
+          mkdir -p dist
+          cp target/release/hear dist/hear-x86_64-unknown-linux-gnu
+          (cd dist && sha256sum hear-x86_64-unknown-linux-gnu > hear-x86_64-unknown-linux-gnu.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*
+          if-no-files-found: error
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows x64 binary
+        run: cargo build --release
+
+      - name: Rename and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\hear.exe dist\hear-x86_64-pc-windows-msvc.exe
+          $hash = (Get-FileHash dist\hear-x86_64-pc-windows-msvc.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  hear-x86_64-pc-windows-msvc.exe" | Out-File -Encoding ascii dist\hear-x86_64-pc-windows-msvc.exe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: [prepare, build-android, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              hear-aarch64-linux-android \
-              hear-aarch64-linux-android.sha256 \
-              --repo "$GITHUB_REPOSITORY" \
-              --clobber
+          ls -la dist
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
           else
-            gh release create "$TAG" \
-              hear-aarch64-linux-android \
-              hear-aarch64-linux-android.sha256 \
-              --repo "$GITHUB_REPOSITORY" \
+            gh release create "$TAG" dist/* \
+              --repo "$REPO" \
               --title "hear $TAG" \
               --generate-notes
           fi
-
-  release-windows:
-    needs: release-android
-    runs-on: windows-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build Windows x64 binary
-        run: cargo build --release
-      - name: Rename and checksum
-        shell: pwsh
-        run: |
-          Copy-Item target\release\hear.exe hear-x86_64-pc-windows-msvc.exe
-          $hash = (Get-FileHash hear-x86_64-pc-windows-msvc.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  hear-x86_64-pc-windows-msvc.exe" | Out-File -Encoding ascii hear-x86_64-pc-windows-msvc.exe.sha256
-      - name: Upload to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: pwsh
-        run: |
-          $tag = if ("${{ github.event.inputs.tag }}" -ne "") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
-          gh release upload "$tag" hear-x86_64-pc-windows-msvc.exe hear-x86_64-pc-windows-msvc.exe.sha256 --clobber
