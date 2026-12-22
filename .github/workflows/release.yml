@@ -92,7 +92,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Windows x64 binary
-        run: cargo build --release --locked
+        run: cargo build --release
       - name: Rename and checksum
         shell: pwsh
         run: |
