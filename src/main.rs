@@ -688,6 +688,9 @@ fn fetch_palette(file: &str, k: usize) -> Vec<PaletteEntry> {
     let mut front_bytes: Option<Vec<u8>> = None;
 
     let mut scan_rev = |rev: &symphonia::core::meta::MetadataRevision| {
+        if front_bytes.is_some() {
+            return;
+        }
         for v in rev.visuals() {
             if v.data.is_empty() {
                 continue;
@@ -707,10 +710,8 @@ fn fetch_palette(file: &str, k: usize) -> Vec<PaletteEntry> {
             scan_rev(rev);
         }
     }
-    if front_bytes.is_none() {
-        if let Some(rev) = probed.format.metadata().current() {
-            scan_rev(rev);
-        }
+    if let Some(rev) = probed.format.metadata().current() {
+        scan_rev(rev);
     }
 
     let Some(raw_img) = front_bytes.or(fallback_bytes) else {
