@@ -21,7 +21,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 use symphonia::default::{get_codecs, get_probe};
 
-const VERSION: &str = "0.4.4";
+const VERSION: &str = "0.4.5";
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 #[repr(C)]
@@ -727,61 +727,6 @@ fn fetch_palette(file: &str, k: usize) -> Vec<PaletteEntry> {
     if buf.len() < 3 * k {
         return Vec::new();
     }
-
-    let pixels: Vec<[u8; 3]> = buf.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
-    let mut centroids = vec![pixels[0]];
-    while centroids.len() < k {
-        let mut best_px = pixels[0];
-        let mut best_d = -1i64;
-        for &p in &pixels {
-            let min_d = centroids.iter().map(|&c| dist_sq(p, c)).min().unwrap_or(0);
-            if min_d > best_d {
-                best_d = min_d;
-                best_px = p;
-            }
-        }
-        centroids.push(best_px);
-    }
-
-    let mut counts = vec![0usize; k];
-    for _ in 0..8 {
-        let mut sums = vec![[0u64; 3]; k];
-        counts.fill(0);
-        for &p in &pixels {
-            let mut idx = 0;
-            let mut best = i64::MAX;
-            for (j, &c) in centroids.iter().enumerate() {
-                let d = dist_sq(p, c);
-                if d < best {
-                    best = d;
-                    idx = j;
-                }
-            }
-            sums[idx][0] += p[0] as u64;
-            sums[idx][1] += p[1] as u64;
-            sums[idx][2] += p[2] as u64;
-            counts[idx] += 1;
-        }
-        for j in 0..k {
-            if counts[j] > 0 {
-                centroids[j] = [
-                    (sums[j][0] / counts[j] as u64) as u8,
-                    (sums[j][1] / counts[j] as u64) as u8,
-                    (sums[j][2] / counts[j] as u64) as u8,
-                ];
-            }
-        }
-    }
-
-    let mut res: Vec<PaletteEntry> = centroids
-        .into_iter()
-        .zip(counts)
-        .filter(|(_, c)| *c > 0)
-        .map(|(rgb, count)| PaletteEntry { rgb, count })
-        .collect();
-    res.sort_by(|a, b| b.count.cmp(&a.count));
-    res
-}
 
     let pixels: Vec<[u8; 3]> = buf.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
     let mut centroids = vec![pixels[0]];
