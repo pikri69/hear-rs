@@ -11,7 +11,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const VERSION: const VERSION: &str = "0.4.1";str = "0.4.2";
+const VERSION: &str = "0.4.2";
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 #[repr(C)]
