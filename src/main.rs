@@ -3483,9 +3483,9 @@ Options:\n\
   -r, --recursive            Scan directories recursively\n\
   -s, --sort <mode>          Sort queue: longest | shortest | az | za | random\n\
   -b, --backend <name>       Force backend: mpv | pacat | aplay | play | ffplay\n\
-  --volume <0-200>           Initial volume percentage (default: 100)\n\
+  -v, --volume <0-200>       Initial volume percentage (default: 100)\n\
   --start <seconds>          Start playback at offset in seconds\n\
-  -v, -V, --version          Print version\n\
+  -V, --version              Print version\n\
   -h, --help                 Print help message"
     );
     print!("{}", rainbow_text(&text));
@@ -3510,7 +3510,7 @@ fn main() {
             i += 1;
             continue;
         }
-        if !end_of_opts && (a == "--version" || a == "-V" || a == "-v") {
+        if !end_of_opts && (a == "--version" || a == "-V") {
             print!("{}", rainbow_text(&format!("hear {VERSION}")));
             return;
         }
@@ -3568,9 +3568,9 @@ fn main() {
                     std::process::exit(1);
                 }
             }
-        } else if !end_of_opts && a == "--volume" {
+        } else if !end_of_opts && (a == "--volume" || a == "-v") {
             if i + 1 >= args.len() {
-                eprintln!("Error: option '--volume' requires a value.");
+                eprintln!("Error: option '{a}' requires a value.");
                 std::process::exit(1);
             }
             match args[i + 1].parse::<u32>() {
@@ -3583,6 +3583,15 @@ fn main() {
             i += 1;
         } else if !end_of_opts && a.starts_with("--volume=") {
             let val = &a["--volume=".len()..];
+            match val.parse::<u32>() {
+                Ok(v) if v <= 200 => init_volume = v,
+                _ => {
+                    eprintln!("Error: invalid volume '{val}' (expected 0..=200).");
+                    std::process::exit(1);
+                }
+            }
+        } else if !end_of_opts && a.starts_with("-v=") {
+            let val = &a["-v=".len()..];
             match val.parse::<u32>() {
                 Ok(v) if v <= 200 => init_volume = v,
                 _ => {

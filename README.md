@@ -70,9 +70,9 @@ hear [options] [--] <file_or_dir ...>
 | `-r`, `--recursive` | Scan directories recursively for audio files |
 | `-s`, `--sort <mode>` | Sort queue: `longest`, `shortest`, `az`, `za`, `random` |
 | `-b`, `--backend <name>` | Force audio backend: `mpv`, `pacat`, `aplay`, `play`, `ffplay` |
-| `--volume <0-200>` | Initial volume percentage (capped at 100% on `ffplay`) |
+| `-v`, `--volume <0-200>` | Initial volume percentage (capped at 100% on `ffplay`) |
 | `--start <seconds>` | Start playback at an offset in seconds |
-| `-v`, `-V`, `--version` | Print version |
+| `-V`, `--version` | Print version |
 | `-h`, `--help` | Print help message |
 
 ## Controls
@@ -82,7 +82,7 @@ hear [options] [--] <file_or_dir ...>
 | `Space` | Pause / resume |
 | `←` / `→` | Seek backward / forward (default 5s) |
 | `0` / `Home` | Restart current track |
-| `1` – `9` | Seek to 10% – 90% of track |
+| `1` - `9` | Seek to 10% - 90% of track |
 | `End` | Jump near end of track |
 | `↑` / `↓` | Jump to previous / next lyric timestamp (or scroll plain-text lyrics / move in queue view) |
 | `Ctrl+←` / `Ctrl+→` | Set custom seek step (seconds) |
