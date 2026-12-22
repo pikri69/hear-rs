@@ -21,7 +21,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 use symphonia::default::{get_codecs, get_probe};
 
-const VERSION: &str = "0.4.3";
+const VERSION: &str = "0.4.4";
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 #[repr(C)]
@@ -2732,7 +2732,9 @@ fn play_track(
                 *last_frame = frame;
                 *last_size = (cols, rows);
                 let mut out = String::from("\x1b[?2026h");
-                if !last_line_widths.is_empty() {
+                if resized && !last_line_widths.is_empty() {
+                    out.push_str("\x1b[2J\x1b[H");
+                } else if !last_line_widths.is_empty() {
                     let prev_rows: usize = last_line_widths
                         .iter()
                         .map(|&w| if w == 0 { 1 } else { (w - 1) / cols + 1 })
