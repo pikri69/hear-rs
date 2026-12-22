@@ -680,23 +680,108 @@ fn dist_sq(a: [u8; 3], b: [u8; 3]) -> i64 {
 }
 
 fn fetch_palette(file: &str, k: usize) -> Vec<PaletteEntry> {
-    let out = match Command::new("ffmpeg")
-        .args([
-            "-v", "error", "-i", file, "-an", "-sn", "-dn", "-vf", "scale=32:32", "-f", "rawvideo",
-            "-pix_fmt", "rgb24", "-",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
+    let Some(mut probed) = open_symphonia(file) else {
+        return Vec::new();
     };
 
-    let buf = out.stdout;
+    let mut fallback_bytes: Option<Vec<u8>> = None;
+    let mut front_bytes: Option<Vec<u8>> = None;
+
+    let mut scan_rev = |rev: &symphonia::core::meta::MetadataRevision| {
+        for v in rev.visuals() {
+            if v.data.is_empty() {
+                continue;
+            }
+            if v.usage == Some(symphonia::core::meta::StandardVisualKey::FrontCover) {
+                front_bytes = Some(v.data.to_vec());
+                return;
+            }
+            if fallback_bytes.is_none() {
+                fallback_bytes = Some(v.data.to_vec());
+            }
+        }
+    };
+
+    if let Some(m) = probed.metadata.get() {
+        if let Some(rev) = m.current() {
+            scan_rev(rev);
+        }
+    }
+    if front_bytes.is_none() {
+        if let Some(rev) = probed.format.metadata().current() {
+            scan_rev(rev);
+        }
+    }
+
+    let Some(raw_img) = front_bytes.or(fallback_bytes) else {
+        return Vec::new();
+    };
+
+    let Ok(img) = image::load_from_memory(&raw_img) else {
+        return Vec::new();
+    };
+    let rgb = img
+        .resize_exact(32, 32, image::imageops::FilterType::Nearest)
+        .to_rgb8();
+    let buf = rgb.as_raw();
     if buf.len() < 3 * k {
         return Vec::new();
     }
+
+    let pixels: Vec<[u8; 3]> = buf.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let mut centroids = vec![pixels[0]];
+    while centroids.len() < k {
+        let mut best_px = pixels[0];
+        let mut best_d = -1i64;
+        for &p in &pixels {
+            let min_d = centroids.iter().map(|&c| dist_sq(p, c)).min().unwrap_or(0);
+            if min_d > best_d {
+                best_d = min_d;
+                best_px = p;
+            }
+        }
+        centroids.push(best_px);
+    }
+
+    let mut counts = vec![0usize; k];
+    for _ in 0..8 {
+        let mut sums = vec![[0u64; 3]; k];
+        counts.fill(0);
+        for &p in &pixels {
+            let mut idx = 0;
+            let mut best = i64::MAX;
+            for (j, &c) in centroids.iter().enumerate() {
+                let d = dist_sq(p, c);
+                if d < best {
+                    best = d;
+                    idx = j;
+                }
+            }
+            sums[idx][0] += p[0] as u64;
+            sums[idx][1] += p[1] as u64;
+            sums[idx][2] += p[2] as u64;
+            counts[idx] += 1;
+        }
+        for j in 0..k {
+            if counts[j] > 0 {
+                centroids[j] = [
+                    (sums[j][0] / counts[j] as u64) as u8,
+                    (sums[j][1] / counts[j] as u64) as u8,
+                    (sums[j][2] / counts[j] as u64) as u8,
+                ];
+            }
+        }
+    }
+
+    let mut res: Vec<PaletteEntry> = centroids
+        .into_iter()
+        .zip(counts)
+        .filter(|(_, c)| *c > 0)
+        .map(|(rgb, count)| PaletteEntry { rgb, count })
+        .collect();
+    res.sort_by(|a, b| b.count.cmp(&a.count));
+    res
+}
 
     let pixels: Vec<[u8; 3]> = buf.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
     let mut centroids = vec![pixels[0]];
