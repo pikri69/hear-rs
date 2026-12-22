@@ -1,6 +1,6 @@
 [package]
 name = "hear"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2021"
 authors = ["pikri69 <fiqrialzulhaq@gmail.com>"]
 description = "Fast terminal audio player with waveform, cover palette, and synced lyrics"
