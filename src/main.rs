@@ -30,7 +30,7 @@ const AUDIO_EXTS: &[&str] = &[
     "webm", "mp1", "mp2",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoopMode {
     Off,
     Queue,
@@ -55,7 +55,7 @@ impl LoopMode {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backend {
     Mpv,
     Pacat,
@@ -159,7 +159,7 @@ struct LyricLine {
     words: Vec<LyricWord>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LyricsKind {
     None,
     Synced,
@@ -2260,7 +2260,7 @@ fn start_playback(
 #[allow(clippy::too_many_arguments)]
 fn play_track(
     backend: Backend,
-    queue: &mut Vec<String>,
+    queue: &mut [String],
     idx: usize,
     no_viz: bool,
     initial_offset: f64,
@@ -2378,7 +2378,6 @@ fn play_track(
     let mut status_msg: Option<(String, Instant)> = None;
     let mut plain_scroll = 0usize;
     let mut quit = false;
-    let mut ended_naturally = false;
 
     start_playback(
         backend,
@@ -2446,7 +2445,6 @@ fn play_track(
     loop {
         if let Ok(gen) = done_rx.try_recv() {
             if gen == cur_gen.load(Ordering::Relaxed) && !paused.load(Ordering::Relaxed) {
-                ended_naturally = true;
                 break;
             }
         }
@@ -3367,11 +3365,7 @@ fn play_track(
     stopped.store(true, Ordering::Relaxed);
     cur_gen.fetch_add(1, Ordering::Relaxed);
     procs.lock().unwrap().kill_all();
-    if ended_naturally {
-        TrackAction::Ended
-    } else {
-        TrackAction::Next
-    }
+    TrackAction::Ended
 }
 
 fn is_audio_file(path: &Path) -> bool {
