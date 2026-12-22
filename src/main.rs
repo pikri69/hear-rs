@@ -11,7 +11,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.4.1";
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 #[repr(C)]
@@ -395,6 +395,69 @@ fn truncate_ansi(s: &str, max_w: usize) -> (String, usize) {
     (out, w)
 }
 
+fn wrap_ansi_lines(s: &str, max_w: usize, cont_indent: &str) -> Vec<String> {
+    if max_w == 0 || strip_ansi_len(s) <= max_w {
+        return vec![s.to_string()];
+    }
+
+    let indent_w = strip_ansi_len(cont_indent);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    let mut active_sgr = String::new();
+    let mut in_esc = false;
+    let mut esc_buf = String::new();
+
+    for ch in s.chars() {
+        if in_esc {
+            esc_buf.push(ch);
+            if ch.is_ascii_alphabetic() {
+                in_esc = false;
+                cur.push_str(&esc_buf);
+                if ch == 'm' {
+                    if esc_buf == "\x1b[0m" || esc_buf == "\x1b[m" {
+                        active_sgr.clear();
+                    } else {
+                        active_sgr.push_str(&esc_buf);
+                    }
+                }
+                esc_buf.clear();
+            }
+            continue;
+        }
+        if ch == '\x1b' {
+            in_esc = true;
+            esc_buf.clear();
+            esc_buf.push(ch);
+            continue;
+        }
+
+        let cw = char_display_width(ch);
+        if cur_w > 0 && cur_w + cw > max_w {
+            if !active_sgr.is_empty() {
+                cur.push_str("\x1b[0m");
+            }
+            out.push(cur);
+            cur = String::new();
+            cur.push_str(cont_indent);
+            cur_w = indent_w;
+            if !active_sgr.is_empty() {
+                cur.push_str(&active_sgr);
+            }
+            if ch == ' ' {
+                continue;
+            }
+        }
+        cur.push(ch);
+        cur_w += cw;
+    }
+
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn fmt_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
@@ -736,6 +799,32 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
         .round()
         .clamp(0.0, 255.0) as u8;
     [r, g, b]
+}
+
+fn rainbow_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 18);
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() % 60) as f32 / 60.0)
+        .unwrap_or(0.0);
+    if seed == 0.0 {
+        seed = 0.28;
+    }
+    let freq = 0.035f32;
+    let spread = 0.08f32;
+    for (row, line) in text.lines().enumerate() {
+        for (col, ch) in line.chars().enumerate() {
+            if ch.is_whitespace() {
+                out.push(ch);
+            } else {
+                let h = (seed + (col as f32) * freq + (row as f32) * spread).rem_euclid(1.0);
+                let [r, g, b] = hsl_to_rgb(h, 0.90, 0.65);
+                out.push_str(&format!("\x1b[38;2;{r};{g};{b}m{ch}"));
+            }
+        }
+        out.push_str("\x1b[0m\n");
+    }
+    out
 }
 
 fn pick_neon_accent(palette: &[PaletteEntry]) -> [u8; 3] {
@@ -1248,6 +1337,53 @@ fn render_word_line(words: &[LyricWord], elapsed: f64, accent: [u8; 3]) -> Strin
     out
 }
 
+fn push_wrapped_lyric_view(
+    lines: &mut Vec<String>,
+    items: Vec<String>,
+    active_idx: usize,
+    avail: usize,
+    max_w: usize,
+) {
+    if items.is_empty() || avail == 0 {
+        return;
+    }
+    let wrapped: Vec<Vec<String>> = items
+        .into_iter()
+        .map(|s| wrap_ansi_lines(&s, max_w, "   "))
+        .collect();
+    let cur_i = active_idx.min(wrapped.len().saturating_sub(1));
+
+    let mut start = cur_i;
+    let mut end = cur_i + 1;
+    let mut used = wrapped[cur_i].len();
+
+    let target_before = avail / 3;
+    let mut before_rows = 0usize;
+    while start > 0 && before_rows + wrapped[start - 1].len() <= target_before {
+        let len = wrapped[start - 1].len();
+        if used + len > avail {
+            break;
+        }
+        start -= 1;
+        used += len;
+        before_rows += len;
+    }
+    while end < wrapped.len() && used + wrapped[end].len() <= avail {
+        used += wrapped[end].len();
+        end += 1;
+    }
+    while start > 0 && used + wrapped[start - 1].len() <= avail {
+        start -= 1;
+        used += wrapped[start].len();
+    }
+
+    for group in &wrapped[start..end] {
+        for wl in group {
+            lines.push(wl.clone());
+        }
+    }
+}
+
 fn render_vu_meter(peak_l: f32, peak_r: f32) -> String {
     let w = 5usize;
     let fill_l = (peak_l * w as f32).round().clamp(0.0, w as f32) as usize;
@@ -1374,6 +1510,9 @@ fn sort_queue(mut list: Vec<String>, mode: Option<&str>) -> Vec<String> {
         return list;
     };
     match m {
+        "random" | "rand" | "shuffle" => {
+            shuffle_vec(&mut list);
+        }
         "az" | "a-z" | "asc" => {
             list.sort_by(|a, b| {
                 let na = Path::new(a)
@@ -2209,46 +2348,46 @@ fn play_track(
                             let active_idx = non_empty.iter().rposition(|l| l.t <= elapsed);
                             match active_idx {
                                 Some(cur_i) => {
-                                    let before = (avail / 3).min(cur_i);
-                                    let mut start = cur_i.saturating_sub(before);
-                                    if start + avail > non_empty.len() {
-                                        start = non_empty.len().saturating_sub(avail);
-                                    }
-                                    let end = (start + avail).min(non_empty.len());
-                                    for (i, l) in non_empty[start..end].iter().enumerate() {
-                                        let real_i = start + i;
-                                        if real_i == cur_i {
-                                            if !l.words.is_empty() {
-                                                let wline =
-                                                    render_word_line(&l.words, elapsed, st.accent);
-                                                lines.push(format!(
-                                                    "\x1b[1;38;2;{nr};{ng};{nb}m-> \x1b[0m{wline}"
-                                                ));
+                                    let items: Vec<String> = non_empty
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, l)| {
+                                            if i == cur_i {
+                                                if !l.words.is_empty() {
+                                                    let wline = render_word_line(
+                                                        &l.words, elapsed, st.accent,
+                                                    );
+                                                    format!(
+                                                        "\x1b[1;38;2;{nr};{ng};{nb}m-> \x1b[0m{wline}"
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "\x1b[1;38;2;{nr};{ng};{nb}m-> {}\x1b[0m",
+                                                        l.text
+                                                    )
+                                                }
+                                            } else if i < cur_i {
+                                                format!("\x1b[2m   {}\x1b[0m", l.text)
                                             } else {
-                                                lines.push(format!(
-                                                    "\x1b[1;38;2;{nr};{ng};{nb}m-> {}\x1b[0m",
+                                                format!(
+                                                    "\x1b[38;2;155;155;165m   {}\x1b[0m",
                                                     l.text
-                                                ));
+                                                )
                                             }
-                                        } else if real_i < cur_i {
-                                            lines.push(format!("\x1b[2m   {}\x1b[0m", l.text));
-                                        } else {
-                                            lines.push(format!(
-                                                "\x1b[38;2;155;155;165m   {}\x1b[0m",
-                                                l.text
-                                            ));
-                                        }
-                                    }
+                                        })
+                                        .collect();
+                                    push_wrapped_lyric_view(&mut lines, items, cur_i, avail, max_w);
                                 }
                                 None => {
-                                    lines.push(format!("\x1b[1;38;2;{nr};{ng};{nb}m-> ♪\x1b[0m"));
-                                    let rest = avail.saturating_sub(1);
-                                    for l in non_empty.iter().take(rest) {
-                                        lines.push(format!(
+                                    let mut items = Vec::with_capacity(non_empty.len() + 1);
+                                    items.push(format!("\x1b[1;38;2;{nr};{ng};{nb}m-> ♪\x1b[0m"));
+                                    for l in &non_empty {
+                                        items.push(format!(
                                             "\x1b[38;2;155;155;165m   {}\x1b[0m",
                                             l.text
                                         ));
                                     }
+                                    push_wrapped_lyric_view(&mut lines, items, 0, avail, max_w);
                                 }
                             }
                         } else {
@@ -2259,25 +2398,22 @@ fn play_track(
                         let total_l = st.lyrics.lines.len();
                         plain_scroll = plain_scroll.min(total_l.saturating_sub(1));
                         let cur_i = plain_scroll;
-                        let before = (avail / 3).min(cur_i);
-                        let mut start = cur_i.saturating_sub(before);
-                        if start + avail > total_l {
-                            start = total_l.saturating_sub(avail);
-                        }
-                        let end = (start + avail).min(total_l);
-                        for (i, l) in st.lyrics.lines[start..end].iter().enumerate() {
-                            let real_i = start + i;
-                            if real_i == cur_i {
-                                lines.push(format!(
-                                    "\x1b[1;38;2;{nr};{ng};{nb}m-> {}\x1b[0m",
-                                    l.text
-                                ));
-                            } else if real_i < cur_i {
-                                lines.push(format!("\x1b[2m   {}\x1b[0m", l.text));
-                            } else {
-                                lines.push(format!("\x1b[38;2;155;155;165m   {}\x1b[0m", l.text));
-                            }
-                        }
+                        let items: Vec<String> = st
+                            .lyrics
+                            .lines
+                            .iter()
+                            .enumerate()
+                            .map(|(i, l)| {
+                                if i == cur_i {
+                                    format!("\x1b[1;38;2;{nr};{ng};{nb}m-> {}\x1b[0m", l.text)
+                                } else if i < cur_i {
+                                    format!("\x1b[2m   {}\x1b[0m", l.text)
+                                } else {
+                                    format!("\x1b[38;2;155;155;165m   {}\x1b[0m", l.text)
+                                }
+                            })
+                            .collect();
+                        push_wrapped_lyric_view(&mut lines, items, cur_i, avail, max_w);
                     }
                     LyricsKind::None => {
                         if st.meta_loaded {
@@ -2419,14 +2555,15 @@ fn play_track(
                             let cur = st.lyrics.lines.iter().rfind(|l| l.t <= elapsed);
                             match cur {
                                 Some(l) if !l.text.is_empty() => {
-                                    if !l.words.is_empty() {
+                                    let lyric_line = if !l.words.is_empty() {
                                         let wline =
                                             render_word_line(&l.words, elapsed, st.accent);
-                                        lines.push(format!(
-                                            "  \x1b[3m\"\x1b[0m{wline}\x1b[3m\"\x1b[0m"
-                                        ));
+                                        format!("  \x1b[3m\"\x1b[0m{wline}\x1b[3m\"\x1b[0m")
                                     } else {
-                                        lines.push(format!("  \x1b[3m\"{}\"\x1b[0m", l.text));
+                                        format!("  \x1b[3m\"{}\"\x1b[0m", l.text)
+                                    };
+                                    for wl in wrap_ansi_lines(&lyric_line, max_w, "   ") {
+                                        lines.push(wl);
                                     }
                                 }
                                 _ => {
@@ -2437,12 +2574,15 @@ fn play_track(
                         LyricsKind::Plain => {
                             let total_l = st.lyrics.lines.len();
                             plain_scroll = plain_scroll.min(total_l.saturating_sub(1));
-                            lines.push(format!(
+                            let lyric_line = format!(
                                 "  \x1b[3m\"{}\"\x1b[0m \x1b[2m[text {}/{}]\x1b[0m",
                                 st.lyrics.lines[plain_scroll].text,
                                 plain_scroll + 1,
                                 total_l
-                            ));
+                            );
+                            for wl in wrap_ansi_lines(&lyric_line, max_w, "   ") {
+                                lines.push(wl);
+                            }
                         }
                         LyricsKind::None => {
                             if st.meta_loaded {
@@ -2522,10 +2662,26 @@ fn play_track(
     TrackAction::Next
 }
 
+fn print_usage() {
+    let text = format!(
+        "hear {VERSION} - terminal audio player & metadata viewer\n\
+Usage: hear [--shuffle] [--loop] [--no-viz] [-s|--sort <mode>] <file1> [file2 ...]\n\
+Sort modes: longest | shortest | az | za | random"
+    );
+    print!("{}", rainbow_text(&text));
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("hear {VERSION}");
+    if args
+        .iter()
+        .any(|a| a == "--version" || a == "-V" || a == "-v")
+    {
+        print!("{}", rainbow_text(&format!("hear {VERSION}")));
+        return;
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_usage();
         return;
     }
 
@@ -2554,9 +2710,7 @@ fn main() {
     }
 
     if files.is_empty() {
-        println!("\x1b[1mhear\x1b[0m {VERSION} - terminal audio player & metadata viewer");
-        println!("Usage: hear [--shuffle] [--loop] [--no-viz] [-s|--sort <mode>] <file1> [file2 ...]");
-        println!("Sort modes: longest | shortest | az | za");
+        print_usage();
         std::process::exit(1);
     }
 
@@ -2566,7 +2720,7 @@ fn main() {
     };
 
     let mut queue = sort_queue(files, sort_mode.as_deref());
-    if flags.contains("--shuffle") {
+    if flags.contains("--shuffle") && !matches!(sort_mode.as_deref(), Some("random" | "rand" | "shuffle")) {
         shuffle_vec(&mut queue);
     }
 
