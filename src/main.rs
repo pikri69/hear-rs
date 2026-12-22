@@ -11,7 +11,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "0.4.1";
+const VERSION: const VERSION: &str = "0.4.1";str = "0.4.2";
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 #[repr(C)]
@@ -803,22 +803,19 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
 
 fn rainbow_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 18);
-    let mut seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() % 60) as f32 / 60.0)
-        .unwrap_or(0.0);
-    if seed == 0.0 {
-        seed = 0.28;
-    }
-    let freq = 0.035f32;
-    let spread = 0.08f32;
+    // Gradien kalem (cyan -> biru -> ungu lembut) ala tokyonight-moon
+    let base_h = 0.52f32;
+    let range_h = 0.24f32;
+    let max_cols = text.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(1) as f32;
+    let total_rows = text.lines().count().max(1) as f32;
     for (row, line) in text.lines().enumerate() {
         for (col, ch) in line.chars().enumerate() {
             if ch.is_whitespace() {
                 out.push(ch);
             } else {
-                let h = (seed + (col as f32) * freq + (row as f32) * spread).rem_euclid(1.0);
-                let [r, g, b] = hsl_to_rgb(h, 0.90, 0.65);
+                let t = ((col as f32 / max_cols) * 0.75 + (row as f32 / total_rows) * 0.25).clamp(0.0, 1.0);
+                let h = (base_h + t * range_h).rem_euclid(1.0);
+                let [r, g, b] = hsl_to_rgb(h, 0.52, 0.74);
                 out.push_str(&format!("\x1b[38;2;{r};{g};{b}m{ch}"));
             }
         }
