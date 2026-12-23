@@ -200,7 +200,7 @@ impl RawGuard {
 
 impl Drop for RawGuard {
     fn drop(&mut self) {
-        let _ = io::stdout().write_all(b"\x1b[?2026l\x1b[?25h\r\n");        
+        let _ = io::stdout().write_all(b"\x1b[?2026l\x1b[?25h\r\n");
         let _ = io::stdout().flush();
         let _ = terminal::disable_raw_mode();
     }
@@ -1057,11 +1057,21 @@ fn pick_neon_accent(palette: &[PaletteEntry]) -> [u8; 3] {
 fn render_palette(palette: &[PaletteEntry]) -> String {
     let blocks: String = palette
         .iter()
-        .map(|p| format!("\x1b[48;2;{};{};{}m    \x1b[0m", p.rgb[0], p.rgb[1], p.rgb[2]))
+        .map(|p| {
+            format!(
+                "\x1b[48;2;{};{};{}m    \x1b[0m",
+                p.rgb[0], p.rgb[1], p.rgb[2]
+            )
+        })
         .collect();
     let hexes: Vec<String> = palette
         .iter()
-        .map(|p| format!("\x1b[2m#{:02x}{:02x}{:02x}\x1b[0m", p.rgb[0], p.rgb[1], p.rgb[2]))
+        .map(|p| {
+            format!(
+                "\x1b[2m#{:02x}{:02x}{:02x}\x1b[0m",
+                p.rgb[0], p.rgb[1], p.rgb[2]
+            )
+        })
         .collect();
     format!("{blocks}  {}", hexes.join(" "))
 }
@@ -1176,7 +1186,13 @@ fn fetch_waveform(file: &str, bars: usize, stop: &AtomicBool) -> (Vec<f32>, f64)
         bucket_sq
             .into_iter()
             .zip(bucket_cnt)
-            .map(|(sq, c)| if c > 0 { (sq / c as f64).sqrt() as f32 } else { 0.0 })
+            .map(|(sq, c)| {
+                if c > 0 {
+                    (sq / c as f64).sqrt() as f32
+                } else {
+                    0.0
+                }
+            })
             .collect()
     } else {
         if dyn_cnt > 0 {
@@ -2129,7 +2145,8 @@ fn start_playback(
                         .map(|b| b.capacity() < decoded.capacity())
                         .unwrap_or(true);
                     if need_new {
-                        sample_buf = Some(SampleBuffer::<i16>::new(decoded.capacity() as u64, spec));
+                        sample_buf =
+                            Some(SampleBuffer::<i16>::new(decoded.capacity() as u64, spec));
                     }
                     let sbuf = sample_buf.as_mut().unwrap();
                     sbuf.copy_interleaved_ref(decoded);
@@ -2612,7 +2629,10 @@ fn play_track(
                         paused.store(false, Ordering::Relaxed);
                         started_at = Instant::now();
                         if backend == Backend::Mpv {
-                            send_mpv_cmd(&ipc_path, r#"{"command":["set_property","pause",false]}"#);
+                            send_mpv_cmd(
+                                &ipc_path,
+                                r#"{"command":["set_property","pause",false]}"#,
+                            );
                         } else {
                             let g = cur_gen.fetch_add(1, Ordering::Relaxed) + 1;
                             start_playback(
@@ -2995,7 +3015,10 @@ fn play_track(
                             qi + 1
                         ));
                     } else {
-                        lines.push(format!("\x1b[2m   {marker} {:>3}. {clean_name}\x1b[0m", qi + 1));
+                        lines.push(format!(
+                            "\x1b[2m   {marker} {:>3}. {clean_name}\x1b[0m",
+                            qi + 1
+                        ));
                     }
                 }
                 if let Some((msg, _)) = &status_msg {
@@ -3260,8 +3283,7 @@ fn play_track(
                             match cur {
                                 Some(l) if !l.text.is_empty() => {
                                     let lyric_line = if !l.words.is_empty() {
-                                        let wline =
-                                            render_word_line(&l.words, elapsed, st.accent);
+                                        let wline = render_word_line(&l.words, elapsed, st.accent);
                                         format!("  \x1b[3m\"\x1b[0m{wline}\x1b[3m\"\x1b[0m")
                                     } else {
                                         format!("  \x1b[3m\"{}\"\x1b[0m", l.text)
@@ -3576,7 +3598,10 @@ fn main() {
             match args[i + 1].parse::<u32>() {
                 Ok(v) if v <= 200 => init_volume = v,
                 _ => {
-                    eprintln!("Error: invalid volume '{}' (expected 0..=200).", args[i + 1]);
+                    eprintln!(
+                        "Error: invalid volume '{}' (expected 0..=200).",
+                        args[i + 1]
+                    );
                     std::process::exit(1);
                 }
             }
@@ -3685,7 +3710,10 @@ fn main() {
     let backend = match backend_opt {
         Some(b) => {
             if !has_cmd(b.as_str()) {
-                eprintln!("Error: requested backend '{}' was not found in PATH.", b.as_str());
+                eprintln!(
+                    "Error: requested backend '{}' was not found in PATH.",
+                    b.as_str()
+                );
                 std::process::exit(1);
             }
             b
@@ -3883,7 +3911,11 @@ mod tests {
 
     #[test]
     fn test_sort_and_loop_mode() {
-        let items = vec!["b.mp3".to_string(), "a.mp3".to_string(), "c.mp3".to_string()];
+        let items = vec![
+            "b.mp3".to_string(),
+            "a.mp3".to_string(),
+            "c.mp3".to_string(),
+        ];
         assert_eq!(
             sort_queue(items.clone(), Some("az")),
             vec!["a.mp3", "b.mp3", "c.mp3"]
