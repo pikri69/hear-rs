@@ -6,7 +6,7 @@ Fast, lightweight terminal audio player & metadata viewer written in Rust - with
 
 - **Pure-Rust audio engine** powered by `symphonia` (MP1/MP2/MP3, AAC/M4A, ALAC, FLAC, OGG/Vorbis, WAV/PCM/ADPCM, AIFF, CAF, MKV/WebM)
 - **Flexible audio output backends:** `mpv`, `pacat`, `aplay`, `play` (SoX), or `ffplay` (auto-detected via `PATH` or selectable with `--backend`)
-- **Cross-platform:** Linux, Android (Termux), Windows x64, and macOS (via `crossterm`)
+- **Cross-platform:** Linux, Android (Termux), and Windows x64 (via `crossterm`)
 - **Rich metadata viewer:** Title, Artist, Album, Genre, Year, Format (real codec name), Sample Rate, Bitrate (excluding cover art), Channels, File Size, and ReplayGain, plus `--info` inspection mode
 - **Pure-Rust cover-art palette:** extracts a 4-color dominant palette and neon accent from embedded JPEG/PNG/WebP artwork using `image`
 - **Responsive waveform & VU meter:** SoundCloud-style progress waveform with headroom (`Hd`) and clip counter
@@ -15,7 +15,7 @@ Fast, lightweight terminal audio player & metadata viewer written in Rust - with
 
 ## Requirements
 
-- **OS:** Linux, Android (Termux), Windows x64, or macOS
+- **OS:** Linux, Android (Termux), or Windows x64
 - **Audio backend (at least one, not required for `--info`):** `mpv`, `pacat`, `aplay`, `play` (SoX), or `ffplay`
 
 ## Install
