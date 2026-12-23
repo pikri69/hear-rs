@@ -38,7 +38,6 @@ jobs:
           echo "Verified version: $PKG_VER"
 
       - name: Check formatting
-        continue-on-error: true
         run: cargo fmt -- --check
 
       - name: Run clippy

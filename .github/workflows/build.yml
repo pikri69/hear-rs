@@ -27,7 +27,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        continue-on-error: true
         run: cargo fmt -- --check
 
       - name: Run clippy
