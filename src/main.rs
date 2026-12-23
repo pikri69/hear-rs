@@ -875,7 +875,7 @@ fn fetch_palette(file: &str, k: usize) -> Vec<PaletteEntry> {
         return Vec::new();
     }
 
-    let pixels: Vec<[u8; 3]> = buf.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let pixels: Vec<[u8; 3]> = buf.as_chunks::<3>().0.to_vec();
     let mut centroids = vec![pixels[0]];
     while centroids.len() < k {
         let mut best_px = pixels[0];
@@ -926,7 +926,7 @@ fn fetch_palette(file: &str, k: usize) -> Vec<PaletteEntry> {
         .filter(|(_, c)| *c > 0)
         .map(|(rgb, count)| PaletteEntry { rgb, count })
         .collect();
-    res.sort_by(|a, b| b.count.cmp(&a.count));
+    res.sort_by_key(|a| std::cmp::Reverse(a.count));
     res
 }
 
