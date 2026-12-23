@@ -154,7 +154,7 @@ jobs:
           cargo build --release --target aarch64-apple-darwin
           mkdir -p dist
           cp target/aarch64-apple-darwin/release/hear dist/hear-aarch64-apple-darwin
-          (cd dist && sha256sum hear-aarch64-apple-darwin > hear-aarch64-apple-darwin.sha256)
+          (cd dist && shasum -a 256 hear-aarch64-apple-darwin > hear-aarch64-apple-darwin.sha256)
 
       - uses: actions/upload-artifact@v4
         with:
