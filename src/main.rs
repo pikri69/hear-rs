@@ -200,7 +200,7 @@ impl RawGuard {
 
 impl Drop for RawGuard {
     fn drop(&mut self) {
-        let _ = io::stdout().write_all(b"\x1b[?2026l\x1b[?25h\n");
+        let _ = io::stdout().write_all(b"\x1b[?2026l\x1b[?25h\r\n");        
         let _ = io::stdout().flush();
         let _ = terminal::disable_raw_mode();
     }
@@ -3348,7 +3348,7 @@ fn play_track(
                     out.push_str(line);
                     out.push_str("\x1b[K");
                     if i + 1 < rendered_lines.len() {
-                        out.push('\n');
+                        out.push_str("\r\n");
                     }
                 }
                 out.push_str("\x1b[J\x1b[?2026l");
