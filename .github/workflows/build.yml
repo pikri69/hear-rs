@@ -27,10 +27,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt -- --check || true
+        run: cargo fmt -- --check
 
       - name: Run clippy
-        run: cargo clippy --all-targets
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run tests
         run: cargo test
@@ -49,6 +49,20 @@ jobs:
 
       - name: Check & test on Windows
         run: cargo test
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release (macOS arm64)
+        run: cargo build --release --target aarch64-apple-darwin
 
   build-android:
     runs-on: ubuntu-latest

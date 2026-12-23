@@ -134,6 +134,34 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-macos:
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS arm64 binary
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin
+          mkdir -p dist
+          cp target/aarch64-apple-darwin/release/hear dist/hear-aarch64-apple-darwin
+          (cd dist && sha256sum hear-aarch64-apple-darwin > hear-aarch64-apple-darwin.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*
+          if-no-files-found: error
+
   build-windows:
     needs: prepare
     runs-on: windows-latest
@@ -165,7 +193,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    needs: [prepare, build-android, build-linux, build-windows]
+    needs: [prepare, build-android, build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
